@@ -35,5 +35,27 @@ jobs:
           JSON
       - working-directory: android
         run: ./gradlew assembleVulkanDebug -PrnllamaVulkan=true -PrnllamaBuildFromSource=true -PreactNativeArchitectures=arm64-v8a -PrnllamaVariants=rnllama,rnllama_v8
+      - name: Sign APK with repository key
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$ANDROID_KEYSTORE_BASE64"
+          test -n "$ANDROID_KEYSTORE_PASSWORD"
+          test -n "$ANDROID_KEY_ALIAS"
+          test -n "$ANDROID_KEY_PASSWORD"
+          KEYSTORE="$RUNNER_TEMP/pocketpal-signing.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+          APK=$(find android/app/build/outputs/apk/vulkan/debug -maxdepth 1 -name '*.apk' -type f -print -quit)
+          test -n "$APK"
+          BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          "$BUILD_TOOLS/zipalign" -f 4 "$APK" "$RUNNER_TEMP/pocketpal-aligned.apk"
+          "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$ANDROID_KEY_ALIAS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD --out "$RUNNER_TEMP/pocketpal-vulkan-signed.apk" "$RUNNER_TEMP/pocketpal-aligned.apk"
+          mv "$RUNNER_TEMP/pocketpal-vulkan-signed.apk" "$APK"
+          "$BUILD_TOOLS/apksigner" verify --verbose "$APK"
+          rm -f "$KEYSTORE" "$RUNNER_TEMP/pocketpal-aligned.apk"
       - uses: actions/upload-artifact@v4
         with: {name: pocketpal-vulkan, path: android/app/build/outputs/apk/vulkan/debug/*.apk}

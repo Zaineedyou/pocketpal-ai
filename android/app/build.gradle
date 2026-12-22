@@ -113,8 +113,8 @@ android {
         applicationId "com.pocketpalai"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 163
-        versionName "1.25.1"
+        versionCode 164
+        versionName "1.25.2"
         buildConfigField "boolean", "EXPERIMENTAL_VULKAN", vulkanExperiment.toString()
         externalNativeBuild {
             cmake {
