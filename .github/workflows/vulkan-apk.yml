@@ -18,13 +18,11 @@ jobs:
       - name: Turnip driver (Adreno)
         env: {GH_TOKEN: '${{ github.token }}'}
         run: |
-          gh release download axfl1-a04 -R bmdhacks/armsx2-turnip -p '*.zip' -D /tmp/tz
-          for z in /tmp/tz/*.zip; do unzip -o "$z" -d /tmp/turnip; done
-          so=$(find /tmp/turnip -name 'libvulkan_freedreno.so' | head -1)
-          sha256sum "$so"
-          echo "4e830157b4dcd91cbae770208f88273b770802819514c2db3faadc36a9c403a8  $so" | sha256sum -c -
+          curl -fsSL -o /tmp/turnip.zip https://github.com/bmdhacks/armsx2-turnip/releases/download/axfl3-011/turnip-axfl3-011-android.zip
+          unzip -o /tmp/turnip.zip -d /tmp/turnip
+          echo "7675600a43f9626d351897940c29a11843e62660c9e2372e32bb586a037f0212  /tmp/turnip/libvulkan_freedreno.so" | sha256sum -c -
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
-          cp "$so" android/app/src/main/jniLibs/arm64-v8a/libvulkan_freedreno.so
+          cp /tmp/turnip/libvulkan_freedreno.so android/app/src/main/jniLibs/arm64-v8a/
       - name: Dummy config
         run: |
           cp .env.example .env
