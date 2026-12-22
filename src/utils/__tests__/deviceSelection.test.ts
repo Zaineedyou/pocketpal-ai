@@ -1,7 +1,12 @@
 import {Platform} from 'react-native';
 import {getBackendDevicesInfo} from 'llama.rn';
 
-import {getDeviceOptions, resolveDeviceSelection} from '../deviceSelection';
+import {
+  getAvailableDevices,
+  getDeviceOptions,
+  isGpuAvailable,
+  resolveDeviceSelection,
+} from '../deviceSelection';
 
 const discover = getBackendDevicesInfo as jest.Mock;
 const device = (deviceName: string) => ({
@@ -21,6 +26,23 @@ describe('Hexagon device selection', () => {
 
   afterEach(() => {
     Platform.OS = originalOS;
+  });
+
+  it('preserves partial device records while collecting diagnostics', async () => {
+    const legacyDevices = [{deviceName: 'CPU', type: 'cpu'}];
+    discover.mockResolvedValue(legacyDevices);
+    await expect(getAvailableDevices()).resolves.toEqual(legacyDevices);
+  });
+
+  it('does not label a discrete Vulkan device as OpenCL', async () => {
+    discover.mockResolvedValue([
+      {backend: 'Vulkan', type: 'gpu', deviceName: 'Vulkan0'},
+      {backend: 'CPU', type: 'cpu', deviceName: 'CPU'},
+    ]);
+    expect((await getDeviceOptions()).map(option => option.id)).toEqual([
+      'cpu',
+    ]);
+    expect(await isGpuAvailable()).toBe(false);
   });
 
   it.each([

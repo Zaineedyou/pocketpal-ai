@@ -29,6 +29,45 @@ class HardwareInfoModule(reactContext: ReactApplicationContext) :
   // already mapped by the time this is called. No System.loadLibrary
   // needed.
   private external fun nativePurgeAll(): Boolean
+  private external fun nativeVulkanInfo(): ByteArray
+
+  private fun vulkanObjectToMap(json: JSONObject): WritableMap {
+    val result = Arguments.createMap()
+    for (key in json.keys()) {
+      when (val value = json.get(key)) {
+        is Boolean -> result.putBoolean(key, value)
+        is Number -> result.putDouble(key, value.toDouble())
+        is String -> result.putString(key, value)
+        is JSONObject -> result.putMap(key, vulkanObjectToMap(value))
+        is JSONArray -> {
+          val array = Arguments.createArray()
+          for (index in 0 until value.length()) {
+            array.pushMap(vulkanObjectToMap(value.getJSONObject(index)))
+          }
+          result.putArray(key, array)
+        }
+        JSONObject.NULL -> result.putNull(key)
+        else -> throw IllegalArgumentException("Unexpected Vulkan capability field: $key")
+      }
+    }
+    return result
+  }
+
+  private fun readVulkanInfo(): WritableMap {
+    return try {
+      val json = JSONObject(String(nativeVulkanInfo(), Charsets.UTF_8))
+      android.util.Log.i("PocketPalVulkan", "capabilities=$json")
+      vulkanObjectToMap(json)
+    } catch (error: Throwable) {
+      android.util.Log.w("PocketPalVulkan", "Capability query unavailable", error)
+      Arguments.createMap().apply {
+        putBoolean("loaderAvailable", false)
+        putBoolean("available", false)
+        putString("reason", "native_query_failed")
+        putArray("devices", Arguments.createArray())
+      }
+    }
+  }
 
   override fun getName(): String = NativeHardwareInfoSpec.NAME
 
@@ -137,6 +176,10 @@ class HardwareInfoModule(reactContext: ReactApplicationContext) :
         else -> "Unknown"
       }
       gpuInfo.putString("gpuType", gpuType)
+
+      if (BuildConfig.EXPERIMENTAL_VULKAN) {
+        gpuInfo.putMap("vulkan", readVulkanInfo())
+      }
 
       promise.resolve(gpuInfo)
     } catch (e: Exception) {

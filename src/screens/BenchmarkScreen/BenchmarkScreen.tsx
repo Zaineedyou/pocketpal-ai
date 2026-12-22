@@ -1,7 +1,14 @@
 import {View, ScrollView} from 'react-native';
-import React, {useState, useCallback, useContext} from 'react';
+import React, {
+  useState,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+} from 'react';
 
 import {v4 as uuidv4} from 'uuid';
+import {toJS} from 'mobx';
 import {observer} from 'mobx-react';
 import RNDeviceInfo from 'react-native-device-info';
 import {Slider} from '../../components/libraryViews';
@@ -21,6 +28,7 @@ import {DeviceInfoCard} from './DeviceInfoCard';
 import {BenchResultCard} from './BenchResultCard';
 
 import {modelStore, benchmarkStore, uiStore} from '../../store';
+import type {GenerationLease} from '../../store/generationLease';
 
 import type {DeviceInfo, Model} from '../../utils/types';
 import {BenchmarkConfig, BenchmarkResult, ModelOrigin} from '../../utils/types';
@@ -43,8 +51,7 @@ const getBinarySteps = (min: number, max: number): number[] => {
 const BENCHMARK_PARAMS_METADATA = {
   pp: {
     validation: {min: 64, max: 4096},
-    descriptionKey:
-      'Number of prompt processing tokens (max: physical batch size)',
+    descriptionKey: 'Number of prompt processing tokens (limited by context)',
     steps: getBinarySteps(64, 4096),
   },
   tg: {
@@ -64,8 +71,24 @@ const BENCHMARK_PARAMS_METADATA = {
   },
 };
 
+// Conservative bound also covers the native benchmark's non-shared pipeline.
+const fitToContext = (config: BenchmarkConfig, contextSize?: number) => {
+  if (!contextSize) return config;
+  const perSequence = Math.floor(contextSize / config.pl);
+  const tg = BENCHMARK_PARAMS_METADATA.tg.steps
+    .filter(value => value <= config.tg && value + 64 <= perSequence)
+    .pop();
+  if (tg === undefined) return config;
+  const pp = BENCHMARK_PARAMS_METADATA.pp.steps
+    .filter(value => value <= config.pp && value + tg <= perSequence)
+    .pop();
+  if (pp === undefined || (pp === config.pp && tg === config.tg)) return config;
+  return {...config, pp, tg, label: 'Custom'};
+};
+
 export const BenchmarkScreen: React.FC = observer(() => {
   const [isRunning, setIsRunning] = useState(false);
+  const runInProgress = useRef(false);
   const [runError, setRunError] = useState(false);
   const [selectedConfig, setSelectedConfig] = useState<BenchmarkConfig>(
     DEFAULT_CONFIGS[0],
@@ -90,6 +113,11 @@ export const BenchmarkScreen: React.FC = observer(() => {
   const theme = useTheme();
   const styles = createStyles(theme);
   const l10n = useContext(L10nContext);
+  const contextSize = modelStore.activeContextSettings?.n_ctx;
+
+  useEffect(() => {
+    setSelectedConfig(previous => fitToContext(previous, contextSize));
+  }, [contextSize]);
 
   const handleSliderChange = (name: string, value: number) => {
     setSelectedConfig(prev => ({
@@ -101,7 +129,11 @@ export const BenchmarkScreen: React.FC = observer(() => {
 
   const handleModelSelect = async (model: Model) => {
     setShowModelMenu(false);
-    if (model.id !== modelStore.activeModelId) {
+    if (
+      model.id !== modelStore.activeModelId ||
+      !modelStore.context ||
+      modelStore.isExperimentalVulkanContextStale
+    ) {
       try {
         await modelStore.selectModel(model);
         setSelectedModel(model);
@@ -127,32 +159,70 @@ export const BenchmarkScreen: React.FC = observer(() => {
     }
   };
 
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const stopBenchmark = async () => {
-    if (modelStore.context) {
-      try {
-        // TODO: This is not working for bench.
-        await modelStore.context.stopCompletion();
-      } catch (error) {
-        console.error('Error stopping benchmark:', error);
-      }
-    }
-  };
-
   const runBenchmark = async () => {
-    if (!modelStore.context || !modelStore.activeModel) {
+    const requestedModel = modelStore.activeModel;
+    if (runInProgress.current || !requestedModel) {
+      return;
+    }
+    if (modelStore.isContextLoading || modelStore.isGenerationBusy) {
+      setRunError(true);
       return;
     }
 
+    runInProgress.current = true;
     setIsRunning(true);
     setRunError(false);
+    let lease: GenerationLease | null = null;
+    let activeContext: typeof modelStore.context;
+    let abortHandler: (() => void) | undefined;
     let peakMemoryUsage: NonNullable<
       BenchmarkResult['peakMemoryUsage']
     > | null = null;
     let memoryCheckInterval: ReturnType<typeof setInterval> | undefined;
-    const startTime = Date.now();
 
     try {
+      const requestedConfig = {...selectedConfig};
+      // Context reload waits for generation to end, so acquire our lease after it.
+      if (!modelStore.context || modelStore.isExperimentalVulkanContextStale) {
+        await modelStore.selectModel(requestedModel);
+      }
+      lease = modelStore.tryAcquireGeneration();
+      const {context, activeModel} = modelStore;
+      if (
+        !lease ||
+        !context ||
+        modelStore.activeModelId !== requestedModel.id ||
+        activeModel?.id !== requestedModel.id ||
+        modelStore.isContextLoading ||
+        modelStore.isExperimentalVulkanContextStale
+      ) {
+        throw new Error('Model or backend changed before benchmark startup');
+      }
+      activeContext = context;
+      abortHandler = () => {
+        Promise.resolve(activeContext?.stopCompletion()).catch(() => {});
+      };
+      if (lease.signal.aborted) {
+        abortHandler();
+        return;
+      }
+      lease.signal.addEventListener('abort', abortHandler, {once: true});
+      const config = fitToContext(
+        requestedConfig,
+        modelStore.activeContextSettings?.n_ctx,
+      );
+      const startTime = Date.now();
+      const {
+        desc: modelDesc,
+        size: modelSize,
+        nParams: modelNParams,
+      } = context.model;
+      const {id: modelId, name: modelName, hfModelFile, filename} = activeModel;
+      const {oid, rfilename} = hfModelFile ?? {};
+      const initSettings = toJS(modelStore.activeContextSettings);
+      const logVulkan =
+        Boolean(modelStore.experimentalVulkanSelection) && Boolean(context.gpu);
+
       // Start memory tracking
       memoryCheckInterval = setInterval(async () => {
         const currentUsage = await trackPeakMemoryUsage();
@@ -165,20 +235,27 @@ export const BenchmarkScreen: React.FC = observer(() => {
         }
       }, 1000);
 
-      const {speedPp: ppAvg, speedTg: tgAvg} = await modelStore.context.bench(
-        selectedConfig.pp,
-        selectedConfig.tg,
-        selectedConfig.pl,
-        selectedConfig.nr,
+      const {speedPp: ppAvg, speedTg: tgAvg} = await context.bench(
+        config.pp,
+        config.tg,
+        config.pl,
+        config.nr,
       );
-      const modelDesc = modelStore.context.model.desc;
-      const modelSize = modelStore.context.model.size;
-      const modelNParams = modelStore.context.model.nParams;
-
+      if (lease?.signal.aborted) {
+        return;
+      }
+      if (
+        !Number.isFinite(ppAvg) ||
+        !Number.isFinite(tgAvg) ||
+        ppAvg <= 0 ||
+        tgAvg <= 0
+      ) {
+        throw new Error('Benchmark returned invalid throughput');
+      }
       const wallTimeMs = Date.now() - startTime;
 
       const result: BenchmarkResult = {
-        config: selectedConfig,
+        config,
         modelDesc,
         modelSize,
         modelNParams,
@@ -187,31 +264,65 @@ export const BenchmarkScreen: React.FC = observer(() => {
         tgAvg,
         tgStd: 0,
         timestamp: new Date().toISOString(),
-        modelId: modelStore.activeModel.id,
-        modelName: modelStore.activeModel.name,
-        oid: modelStore.activeModel.hfModelFile?.oid,
-        rfilename: modelStore.activeModel.hfModelFile?.rfilename,
-        filename: modelStore.activeModel.filename,
+        modelId,
+        modelName,
+        oid,
+        rfilename,
+        filename,
         peakMemoryUsage: peakMemoryUsage || undefined,
         wallTimeMs,
         uuid: uuidv4(),
-        initSettings: modelStore.activeContextSettings,
+        initSettings,
       };
 
       benchmarkStore.addResult(result);
+      if (logVulkan) {
+        console.info(
+          '[PocketPalVulkan] benchmark',
+          JSON.stringify({
+            devices:
+              result.initSettings && 'devices' in result.initSettings
+                ? result.initSettings.devices
+                : [],
+            gpuLayersParameter: result.initSettings?.n_gpu_layers ?? null,
+            promptTokensPerSecond: ppAvg,
+            generationTokensPerSecond: tgAvg,
+            config,
+            wallTimeMs,
+          }),
+        );
+      }
     } catch (error) {
+      if (lease?.signal.aborted) {
+        return;
+      }
+      if (activeContext) {
+        try {
+          modelStore.reportExternalDecodeError(activeContext, error);
+        } catch (recoveryError) {
+          console.warn(
+            '[PocketPalVulkan] benchmark recovery scheduling failed',
+            recoveryError,
+          );
+        }
+      }
       setRunError(true);
       if (error instanceof Error) {
         console.error('Benchmark error:', error);
       }
     } finally {
       clearInterval(memoryCheckInterval);
+      if (lease && abortHandler) {
+        lease.signal.removeEventListener('abort', abortHandler);
+      }
+      lease?.end();
+      runInProgress.current = false;
       setIsRunning(false);
     }
   };
 
   const handlePresetSelect = (config: BenchmarkConfig) => {
-    setSelectedConfig(config);
+    setSelectedConfig(fitToContext(config, contextSize));
   };
 
   const handleDeleteResult = (timestamp: string) => {
@@ -290,9 +401,15 @@ export const BenchmarkScreen: React.FC = observer(() => {
     if (!modelStore.activeContextSettings) {
       return BENCHMARK_PARAMS_METADATA.pp.validation.max;
     }
-    return Math.min(
-      modelStore.activeContextSettings.n_ubatch,
+    const limit = Math.min(
+      Math.floor(modelStore.activeContextSettings.n_ctx / selectedConfig.pl) -
+        selectedConfig.tg,
       BENCHMARK_PARAMS_METADATA.pp.validation.max,
+    );
+    return (
+      BENCHMARK_PARAMS_METADATA.pp.steps
+        .filter(value => value <= limit)
+        .pop() ?? 0
     );
   };
 
@@ -353,6 +470,14 @@ export const BenchmarkScreen: React.FC = observer(() => {
     if (name === 'pp') {
       const maxValue = getMaxPPValue();
       steps = steps.filter(step => step <= maxValue);
+    } else if (name === 'tg' && contextSize) {
+      const maxValue =
+        Math.floor(contextSize / selectedConfig.pl) - selectedConfig.pp;
+      steps = steps.filter(step => step <= maxValue);
+    }
+
+    if (steps.length === 0) {
+      steps = [metadata.steps[0]];
     }
 
     const stepIndex = steps.indexOf(selectedConfig[name]);
@@ -557,9 +682,20 @@ export const BenchmarkScreen: React.FC = observer(() => {
             ) : (
               <>
                 {!modelStore.context ? (
-                  <Text style={styles.warning}>
-                    {l10n.benchmark.messages.pleaseSelectModel}
-                  </Text>
+                  <>
+                    <Text style={styles.warning}>
+                      {l10n.benchmark.messages.pleaseSelectModel}
+                    </Text>
+                    {runError && !isRunning && (
+                      <Text
+                        testID="benchmark-run-error"
+                        style={styles.errorText}
+                        accessibilityRole="alert"
+                        accessibilityLiveRegion="polite">
+                        {l10n.benchmark.messages.testFailed}
+                      </Text>
+                    )}
+                  </>
                 ) : (
                   <>
                     <Button
@@ -577,7 +713,13 @@ export const BenchmarkScreen: React.FC = observer(() => {
                       testID="start-test-button"
                       mode="contained"
                       onPress={runBenchmark}
-                      disabled={isRunning}
+                      disabled={
+                        isRunning ||
+                        (!!contextSize &&
+                          selectedConfig.pl *
+                            (selectedConfig.pp + selectedConfig.tg) >
+                            contextSize)
+                      }
                       style={styles.button}>
                       {isRunning
                         ? l10n.benchmark.buttons.runningTest

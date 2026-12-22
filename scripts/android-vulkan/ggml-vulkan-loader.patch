@@ -1,0 +1,175 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+index 3e04eef..fc1d2a8 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -477,7 +477,7 @@ static void ggml_vk_buffer_write_nc_async(ggml_backend_vk_context * ctx, vk_cont
+     VkBufferCopy buf_copy{ 0, offset, copy_size };
+ 
+     ggml_vk_sync_buffers(ctx, subctx);
+-    vkCmdCopyBuffer(subctx->s->buffer->buf, (VkBuffer)staging->buffer, (VkBuffer)dst->buffer, 1, &buf_copy);
++    VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdCopyBuffer(subctx->s->buffer->buf, (VkBuffer)staging->buffer, (VkBuffer)dst->buffer, 1, &buf_copy);
+ 
+     for (uint64_t i3 = 0; i3 < ne3; i3++) {
+         for (uint64_t i2 = 0; i2 < ne2; i2++) {
+@@ -763,7 +763,7 @@ void ggml_vk_buffer_copy_async(vk_context& ctx, vk_buffer& dst, size_t dst_offse
+ 
+     VkBufferCopy bc{ src_offset, dst_offset, size };
+ 
+-    vkCmdCopyBuffer(ctx->s->buffer->buf, (VkBuffer)src->buffer, (VkBuffer)dst->buffer, 1, &bc);
++    VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdCopyBuffer(ctx->s->buffer->buf, (VkBuffer)src->buffer, (VkBuffer)dst->buffer, 1, &bc);
+ }
+ 
+ void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& src, size_t src_offset, size_t size) {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 502f733..b0b71d8 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,5 +1,12 @@
+ #include "ggml-vulkan-common.h"
+ 
++#if defined(__ANDROID__)
++#include <android/log.h>
++#endif
++#ifndef VK_VENDOR_ID_ARM
++#define VK_VENDOR_ID_ARM 0x13b5
++#endif
++
+ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
+     vk::PhysicalDeviceProperties props = device.getProperties();
+ 
+@@ -4557,7 +4564,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+             device_extensions.push_back("VK_EXT_device_fault");
+         }
+ 
+-        vkGetPhysicalDeviceFeatures2(device->physical_device, &device_features2);
++        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceFeatures2(device->physical_device, &device_features2);
+ 
+         device->device_fault = device->device_fault && fault_features.deviceFault;
+ 
+@@ -4745,7 +4752,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+             std::vector<VkCooperativeMatrixPropertiesKHR> cm_props;
+ 
+             PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR pfn_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR =
+-                (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)vkGetInstanceProcAddr(vk_instance.instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
++                (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr(vk_instance.instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+ 
+             uint32_t cm_props_num;
+ 
+@@ -4852,10 +4859,17 @@ vk_device ggml_vk_get_device(size_t idx) {
+             .setPEnabledExtensionNames(device_extensions);
+         device_create_info.setPNext(&device_features2);
+         device->device = device->physical_device.createDevice(device_create_info);
++#if defined(__ANDROID__) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
++        __android_log_print(ANDROID_LOG_INFO, "PocketPalVulkan",
++            "COOPMAT_DEVICE active=%d fp16_fp32=%ux%ux%u int8=%d int_shape=%ux%ux%u",
++            int(device->coopmat_support), device->coopmat_m, device->coopmat_n, device->coopmat_k,
++            int(device->coopmat_support && device->coopmat_int_support),
++            device->coopmat_int_m, device->coopmat_int_n, device->coopmat_int_k);
++#endif
+ 
+         if (device->device_fault) {
+             device->pfn_vkGetDeviceFaultInfoEXT = (PFN_vkGetDeviceFaultInfoEXT)
+-                vkGetDeviceProcAddr(device->device, "vkGetDeviceFaultInfoEXT");
++                VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(device->device, "vkGetDeviceFaultInfoEXT");
+         }
+ 
+         // Queues
+@@ -4863,6 +4877,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+ 
+         // Shaders
+         // Disable matmul tile sizes early if performance low or not supported
++        const bool disable_arm_mul_mat_l = (device->vendor_id == VK_VENDOR_ID_ARM) && (std::string(device->properties.deviceName.data()).find("Mali-G925") != std::string::npos) && (getenv("GGML_VK_DISABLE_MUL_MAT_L") != nullptr);
+         for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
+             switch (device->vendor_id) {
+ #ifndef GGML_VULKAN_RUN_TESTS
+@@ -4910,6 +4925,14 @@ vk_device ggml_vk_get_device(size_t idx) {
+                 device->mul_mat_id_m[i] = true;
+                 device->mul_mat_id_s[i] = true;
+                 break;
++            case VK_VENDOR_ID_ARM:
++                device->mul_mat_l[i] = !disable_arm_mul_mat_l;
++                device->mul_mat_m[i] = true;
++                device->mul_mat_s[i] = true;
++                device->mul_mat_id_l[i] = !disable_arm_mul_mat_l;
++                device->mul_mat_id_m[i] = true;
++                device->mul_mat_id_s[i] = true;
++                break;
+ #endif
+             default:
+                 device->mul_mat_l[i] = true;
+@@ -4941,6 +4964,14 @@ vk_device ggml_vk_get_device(size_t idx) {
+             device->mul_mat_id_m_int[i] = device->mul_mat_id_m[i];
+             device->mul_mat_id_s_int[i] = device->mul_mat_id_s[i];
+         }
++#if defined(__ANDROID__)
++        __android_log_print(ANDROID_LOG_INFO, "PocketPalVulkan",
++            "MATMUL_TILES vendor=0x%x mul_mat_l=%d mul_mat_m=%d mul_mat_s=%d",
++            device->vendor_id,
++            int(device->mul_mat_l[GGML_TYPE_Q4_K]),
++            int(device->mul_mat_m[GGML_TYPE_Q4_K]),
++            int(device->mul_mat_s[GGML_TYPE_Q4_K]));
++#endif
+ 
+ 
+         std::vector<vk::DescriptorSetLayoutBinding> dsl_binding;
+@@ -5193,7 +5224,7 @@ static void ggml_vk_print_gpu_info(size_t idx) {
+     }
+ #endif
+ 
+-    vkGetPhysicalDeviceFeatures2(physical_device, &device_features2);
++    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceFeatures2(physical_device, &device_features2);
+ 
+     fp16 = fp16 && vk12_features.shaderFloat16;
+ 
+@@ -5269,6 +5300,13 @@ DispatchLoaderDynamic & ggml_vk_default_dispatcher() {
+ }
+ 
+ void ggml_vk_instance_init() {
++    // PocketPal: the app publishes the Turnip entry point before this backend starts.
++    PFN_vkGetInstanceProcAddr pp_gipa = &::vkGetInstanceProcAddr;
++    if (const char * pp = getenv("POCKETPAL_VK_GIPA")) {
++        pp_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(std::stoull(pp, nullptr, 16));
++    }
++    VULKAN_HPP_DEFAULT_DISPATCHER.init(pp_gipa);
++
+     if (vk_instance_initialized) {
+         return;
+     }
+@@ -5338,12 +5376,12 @@ void ggml_vk_instance_init() {
+ 
+     if (debug_utils_ext) {
+         vk_instance.debug_utils_support              = true;
+-        vk_instance.pfn_vkSetDebugUtilsObjectNameEXT = (PFN_vkSetDebugUtilsObjectNameEXT) vkGetInstanceProcAddr(vk_instance.instance, "vkSetDebugUtilsObjectNameEXT");
+-        vk_instance.pfn_vkQueueBeginDebugUtilsLabelEXT = (PFN_vkQueueBeginDebugUtilsLabelEXT) vkGetInstanceProcAddr(vk_instance.instance, "vkQueueBeginDebugUtilsLabelEXT");
+-        vk_instance.pfn_vkQueueEndDebugUtilsLabelEXT = (PFN_vkQueueEndDebugUtilsLabelEXT) vkGetInstanceProcAddr(vk_instance.instance, "vkQueueEndDebugUtilsLabelEXT");
+-        vk_instance.pfn_vkCmdBeginDebugUtilsLabelEXT = (PFN_vkCmdBeginDebugUtilsLabelEXT) vkGetInstanceProcAddr(vk_instance.instance, "vkCmdBeginDebugUtilsLabelEXT");
+-        vk_instance.pfn_vkCmdEndDebugUtilsLabelEXT =   (PFN_vkCmdEndDebugUtilsLabelEXT) vkGetInstanceProcAddr(vk_instance.instance, "vkCmdEndDebugUtilsLabelEXT");
+-        vk_instance.pfn_vkCmdInsertDebugUtilsLabelEXT = (PFN_vkCmdInsertDebugUtilsLabelEXT) vkGetInstanceProcAddr(vk_instance.instance, "vkCmdInsertDebugUtilsLabelEXT");
++        vk_instance.pfn_vkSetDebugUtilsObjectNameEXT = (PFN_vkSetDebugUtilsObjectNameEXT) VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr(vk_instance.instance, "vkSetDebugUtilsObjectNameEXT");
++        vk_instance.pfn_vkQueueBeginDebugUtilsLabelEXT = (PFN_vkQueueBeginDebugUtilsLabelEXT) VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr(vk_instance.instance, "vkQueueBeginDebugUtilsLabelEXT");
++        vk_instance.pfn_vkQueueEndDebugUtilsLabelEXT = (PFN_vkQueueEndDebugUtilsLabelEXT) VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr(vk_instance.instance, "vkQueueEndDebugUtilsLabelEXT");
++        vk_instance.pfn_vkCmdBeginDebugUtilsLabelEXT = (PFN_vkCmdBeginDebugUtilsLabelEXT) VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr(vk_instance.instance, "vkCmdBeginDebugUtilsLabelEXT");
++        vk_instance.pfn_vkCmdEndDebugUtilsLabelEXT =   (PFN_vkCmdEndDebugUtilsLabelEXT) VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr(vk_instance.instance, "vkCmdEndDebugUtilsLabelEXT");
++        vk_instance.pfn_vkCmdInsertDebugUtilsLabelEXT = (PFN_vkCmdInsertDebugUtilsLabelEXT) VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr(vk_instance.instance, "vkCmdInsertDebugUtilsLabelEXT");
+     }
+ 
+     vk_perf_logger_enabled = getenv("GGML_VK_PERF_LOGGER") != nullptr;
+@@ -5363,6 +5401,9 @@ void ggml_vk_instance_init() {
+ 
+     // See https://github.com/KhronosGroup/Vulkan-Hpp?tab=readme-ov-file#extensions--per-device-function-pointers-
+     VULKAN_HPP_DEFAULT_DISPATCHER.init(vk_instance.instance);
++    if (VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceFeatures2 == nullptr) {
++        throw vk::SystemError(vk::Result::eErrorFeatureNotPresent, "vkGetPhysicalDeviceFeatures2 unavailable");
++    }
+ 
+     std::vector<vk::PhysicalDevice> devices = vk_instance.instance.enumeratePhysicalDevices();
+ 
+@@ -16612,7 +16653,7 @@ bool ggml_vk_device_is_supported(const vk::PhysicalDevice & vkdev) {
+     vk11_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+     device_features2.pNext = &vk11_features;
+ 
+-    vkGetPhysicalDeviceFeatures2(vkdev, &device_features2);
++    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceFeatures2(vkdev, &device_features2);
+ 
+     return vk11_features.storageBuffer16BitAccess;
+ }

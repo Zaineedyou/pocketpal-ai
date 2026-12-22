@@ -30,6 +30,38 @@ describe('LocalCompletionEngine', () => {
     engine = new LocalCompletionEngine(mockContext);
   });
 
+  it('reports completion failure once while preserving the original error', async () => {
+    const failure = new Error('RNLLAMA_FATAL_DECODE status=-3');
+    (mockContext.completion as jest.Mock).mockRejectedValueOnce(failure);
+    const onError = jest.fn();
+    const local = new LocalCompletionEngine(mockContext, true, onError);
+    await expect(local.completion({messages: []} as any)).rejects.toBe(failure);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(failure);
+  });
+
+  it('preserves emitted partial output and does not replay a failed completion', async () => {
+    const failure = new Error('RNLLAMA_FATAL_DECODE status=-3');
+    (mockContext.completion as jest.Mock).mockImplementationOnce(
+      async (_params, callback) => {
+        callback({content: 'partial'});
+        throw failure;
+      },
+    );
+    const onToken = jest.fn();
+    const onError = jest.fn();
+    const local = new LocalCompletionEngine(mockContext, true, onError);
+    await expect(local.completion({messages: []} as any, onToken)).rejects.toBe(
+      failure,
+    );
+    expect(onToken).toHaveBeenCalledTimes(1);
+    expect(onToken).toHaveBeenCalledWith(
+      expect.objectContaining({content: 'partial'}),
+    );
+    expect(mockContext.completion).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
   it('delegates completion call to LlamaContext', async () => {
     const mockResult = {
       text: 'Hello world',
@@ -62,6 +94,28 @@ describe('LocalCompletionEngine', () => {
     expect(result.stopped_eos).toBe(true);
     expect(result.tokens_predicted).toBe(2);
     expect(result.timings).toEqual({predicted_per_second: 50});
+  });
+
+  it('logs only numeric throughput for experimental local completions', async () => {
+    const log = jest.spyOn(console, 'info').mockImplementation(() => {});
+    try {
+      (mockContext.completion as jest.Mock).mockResolvedValueOnce({
+        text: 'private response',
+        timings: {prompt_per_second: 12, predicted_per_second: 4},
+      });
+      await new LocalCompletionEngine(mockContext, true).completion({
+        messages: [{role: 'user', content: 'private prompt'}],
+      } as any);
+      expect(log).toHaveBeenCalledWith(
+        '[PocketPalVulkan] completion',
+        JSON.stringify({
+          promptTokensPerSecond: 12,
+          generationTokensPerSecond: 4,
+        }),
+      );
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it('hands llama.rn the default unlimited n_predict as-is', async () => {

@@ -24,6 +24,34 @@ export interface CPUInfo {
   cpuCapacities?: number[];
 }
 
+export interface VulkanDeviceInfo {
+  name: string;
+  apiVersion: string;
+  vendorId: number;
+  deviceId: number;
+  driverVersion: number;
+  driverName: string;
+  driverInfo: string;
+  computeQueue: boolean;
+  computeQueueFamily: number;
+  fp16: boolean;
+  int8: boolean;
+  integerDotProduct: boolean;
+  integerDotProductQueried: boolean;
+  subgroupSize: number;
+  bufferDeviceAddress: boolean;
+  scalarBlockLayout: boolean;
+  storageBuffer16BitAccess: boolean;
+}
+
+export interface VulkanInfo {
+  loaderAvailable: boolean;
+  available: boolean;
+  reason: string;
+  instanceApiVersion?: string;
+  devices: VulkanDeviceInfo[];
+}
+
 export interface GPUInfo {
   renderer: string;
   vendor: string;
@@ -33,6 +61,7 @@ export interface GPUInfo {
   hasPowerVR: boolean;
   supportsOpenCL: boolean;
   gpuType: string;
+  vulkan?: VulkanInfo;
 }
 
 export interface Spec extends TurboModule {

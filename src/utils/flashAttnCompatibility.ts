@@ -8,7 +8,13 @@ import {CacheType, DraftConfig} from './types';
 import {getAvailableDevices} from './deviceSelection';
 
 export type FlashAttnType = 'auto' | 'on' | 'off';
-export type BackendType = 'metal' | 'opencl' | 'hexagon' | 'cpu' | 'blas';
+export type BackendType =
+  | 'metal'
+  | 'opencl'
+  | 'vulkan'
+  | 'hexagon'
+  | 'cpu'
+  | 'blas';
 
 /**
  * The flash-attention type a load sends when the user has not set one.
@@ -52,8 +58,13 @@ export async function inferBackendType(
       return 'hexagon';
     }
 
-    // Any other device on Android is assumed to be GPU (OpenCL/Vulkan)
-    // (e.g., "Adreno 730", "Mali-G78", etc.)
+    // Vulkan GPU (e.g., "Vulkan0")
+    if (deviceLower.startsWith('vulkan')) {
+      return 'vulkan';
+    }
+
+    // Any other device on Android is assumed to be GPU (OpenCL)
+    // (e.g., "Adreno 730", etc.)
     if (Platform.OS === 'android') {
       return 'opencl';
     }

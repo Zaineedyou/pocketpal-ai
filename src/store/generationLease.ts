@@ -105,6 +105,13 @@ export class GenerationSlot {
     return this.activeEnded;
   }
 
+  /** Snapshot the current lease without aborting it. */
+  activeSnapshot(): {signal: AbortSignal; ended: Promise<void>} | null {
+    return this.active
+      ? {signal: this.active.signal, ended: this.activeEnded}
+      : null;
+  }
+
   private grant(engine: CompletionEngine, endTurn: () => void): Lease {
     let markEnded!: () => void;
     this.activeEnded = new Promise(resolve => {

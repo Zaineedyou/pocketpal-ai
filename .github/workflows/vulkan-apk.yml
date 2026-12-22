@@ -1,0 +1,39 @@
+name: Vulkan APK (experimental)
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '22.21.0'}
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - run: sudo apt-get update && sudo apt-get install -y clang ninja-build
+      - run: npm install -g yarn && yarn install
+      - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.3.13750724"'
+      - run: INIT_CWD="$GITHUB_WORKSPACE" node node_modules/react-native-enriched-markdown/postinstall.mjs
+      - run: node scripts/prepare-android-vulkan.js
+      - name: Turnip driver (Adreno)
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          gh release download axfl1-a04 -R bmdhacks/armsx2-turnip -p '*.zip' -D /tmp/tz
+          for z in /tmp/tz/*.zip; do unzip -o "$z" -d /tmp/turnip; done
+          so=$(find /tmp/turnip -name 'libvulkan_freedreno.so' | head -1)
+          sha256sum "$so"
+          echo "4e830157b4dcd91cbae770208f88273b770802819514c2db3faadc36a9c403a8  $so" | sha256sum -c -
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp "$so" android/app/src/main/jniLibs/arm64-v8a/libvulkan_freedreno.so
+      - name: Dummy config
+        run: |
+          cp .env.example .env
+          cat > android/app/google-services.json <<'JSON'
+          {"project_info":{"project_number":"1","project_id":"dummy","storage_bucket":"dummy.appspot.com"},
+           "client":[{"client_info":{"mobilesdk_app_id":"1:1:android:1","android_client_info":{"package_name":"com.pocketpalai.vulkan"}},
+           "api_key":[{"current_key":"dummy"}]}],"configuration_version":"1"}
+          JSON
+      - working-directory: android
+        run: ./gradlew assembleVulkanDebug -PrnllamaVulkan=true -PrnllamaBuildFromSource=true -PreactNativeArchitectures=arm64-v8a -PrnllamaVariants=rnllama,rnllama_v8
+      - uses: actions/upload-artifact@v4
+        with: {name: pocketpal-vulkan, path: android/app/build/outputs/apk/vulkan/debug/*.apk}

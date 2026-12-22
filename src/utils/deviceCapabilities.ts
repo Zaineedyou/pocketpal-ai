@@ -1,7 +1,56 @@
 import {Platform} from 'react-native';
 import DeviceInfo from 'react-native-device-info';
 import NativeHardwareInfo from '../specs/NativeHardwareInfo';
-import type {CPUInfo, GPUInfo} from '../specs/NativeHardwareInfo';
+import type {CPUInfo, GPUInfo, VulkanInfo} from '../specs/NativeHardwareInfo';
+import type {NativeBackendDeviceInfo} from 'llama.rn';
+import {getAvailableDevices} from './deviceSelection';
+
+export interface VulkanRuntimeSupport {
+  available: boolean;
+  reason?: string;
+  capabilities?: VulkanInfo;
+  device?: NativeBackendDeviceInfo;
+}
+
+/** Query capabilities and the actual ggml registry without selecting a backend. */
+export async function getVulkanRuntimeSupport(
+  snapshot?: VulkanInfo,
+): Promise<VulkanRuntimeSupport> {
+  if (Platform.OS !== 'android') {
+    return {available: false, reason: 'not_android'};
+  }
+  try {
+    const capabilities =
+      snapshot ?? (await NativeHardwareInfo.getGPUInfo()).vulkan;
+    if (!capabilities) {
+      return {available: false, reason: 'not_enabled'};
+    }
+    if (!capabilities.loaderAvailable || !capabilities.available) {
+      return {
+        available: false,
+        reason: capabilities.reason || 'vulkan_unavailable',
+        capabilities,
+      };
+    }
+    if (
+      !capabilities.devices.some(
+        device => device.computeQueue && device.storageBuffer16BitAccess,
+      )
+    ) {
+      return {available: false, reason: 'no_compute_device', capabilities};
+    }
+    const device = (await getAvailableDevices()).find(
+      candidate =>
+        candidate.backend?.toLowerCase() === 'vulkan' &&
+        (candidate.type === 'gpu' || candidate.type === 'igpu'),
+    );
+    return device
+      ? {available: true, capabilities, device}
+      : {available: false, reason: 'no_ggml_vulkan_device', capabilities};
+  } catch {
+    return {available: false, reason: 'query_failed'};
+  }
+}
 
 /**
  * Device GPU capabilities result
@@ -9,6 +58,8 @@ import type {CPUInfo, GPUInfo} from '../specs/NativeHardwareInfo';
 export interface GpuCapabilities {
   /** Whether GPU acceleration is supported on this device */
   isSupported: boolean;
+  /** Present only in builds with experimental Vulkan diagnostics enabled. */
+  vulkan?: VulkanRuntimeSupport;
   /** Reason why GPU is not supported (if applicable) */
   reason?:
     | 'ios_version'
@@ -89,6 +140,17 @@ export async function checkGpuSupport(): Promise<GpuCapabilities> {
         NativeHardwareInfo.getCPUInfo(),
       ]);
 
+      // Experimental diagnostics only; retain the current OpenCL/UI policy.
+      const vulkan = gpuInfo.vulkan
+        ? await getVulkanRuntimeSupport(gpuInfo.vulkan)
+        : undefined;
+      if (vulkan) {
+        console.info(
+          '[PocketPalVulkan] runtime_support',
+          JSON.stringify(vulkan),
+        );
+      }
+
       const hasAdreno = gpuInfo.hasAdreno ?? false;
       const hasI8mm = cpuInfo.hasI8mm ?? false;
       const hasDotProd = cpuInfo.hasDotProd ?? false;
@@ -109,6 +171,7 @@ export async function checkGpuSupport(): Promise<GpuCapabilities> {
 
       return {
         isSupported,
+        ...(vulkan ? {vulkan} : {}),
         reason,
         details: {
           hasAdreno,

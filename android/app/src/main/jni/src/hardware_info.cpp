@@ -21,6 +21,11 @@
 #include <dlfcn.h>
 #include <jni.h>
 #include <malloc.h>
+#include <string>
+
+#ifdef POCKETPAL_VULKAN_DIAGNOSTICS
+#include "vulkan_capabilities.h"
+#endif
 
 typedef int (*mallopt_fn_t)(int, int);
 
@@ -30,6 +35,21 @@ typedef int (*mallopt_fn_t)(int, int);
 #define HW_INFO_LOG_TAG "PocketPalHardwareInfo"
 #define HW_INFO_LOGI(...) \
     __android_log_print(ANDROID_LOG_INFO, HW_INFO_LOG_TAG, __VA_ARGS__)
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_pocketpal_HardwareInfoModule_nativeVulkanInfo(JNIEnv *env, jobject /* this */) {
+    std::string json = "{\"loaderAvailable\":false,\"available\":false,\"reason\":\"not_enabled\",\"devices\":[]}";
+#ifdef POCKETPAL_VULKAN_DIAGNOSTICS
+    try {
+        json = pocketpal_vulkan_capabilities_json();
+    } catch (...) {
+        json = "{\"loaderAvailable\":false,\"available\":false,\"reason\":\"native_query_failed\",\"devices\":[]}";
+    }
+#endif
+    const auto result = env->NewByteArray(static_cast<jsize>(json.size()));
+    if (result) env->SetByteArrayRegion(result, 0, static_cast<jsize>(json.size()), reinterpret_cast<const jbyte *>(json.data()));
+    return result;
+}
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_pocketpal_HardwareInfoModule_nativePurgeAll(JNIEnv* /* env */, jobject /* this */) {

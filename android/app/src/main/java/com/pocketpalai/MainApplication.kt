@@ -49,6 +49,14 @@ class MainApplication : Application(), ReactApplication {
 
   override fun onCreate() {
     super.onCreate()
+    VulkanPrecisionProbe.configureOrdinaryMatmul(
+      debug = BuildConfig.DEBUG,
+      experimentalVulkan = BuildConfig.EXPERIMENTAL_VULKAN,
+      applicationId = BuildConfig.APPLICATION_ID,
+      applyPolicy = { Os.setenv(VulkanPrecisionProbe.MUL_MAT_L_ENVIRONMENT_KEY, "1", true) },
+      policyPresent = { Os.getenv(VulkanPrecisionProbe.MUL_MAT_L_ENVIRONMENT_KEY) != null },
+      log = { android.util.Log.i("PocketPalVulkan", it) },
+    )
     // Enable Adreno large buffer support on Qualcomm A7X/A8X GPUs.
     // The OpenCL backend in llama.rn self-gates on GPU family and the
     // cl_qcom_large_buffer extension — this is a no-op on non-Adreno devices.
@@ -57,6 +65,7 @@ class MainApplication : Application(), ReactApplication {
     Os.setenv("GGML_OPENCL_ADRENO_USE_LARGE_BUFFER", "1", true)
     Os.setenv("GGML_HEXAGON_HOSTBUF", "0", true)
     SoLoader.init(this, OpenSourceMergedSoMapping)
+    if (BuildConfig.EXPERIMENTAL_VULKAN) Turnip.install(this)
     if (BuildConfig.IS_NEW_ARCHITECTURE_ENABLED) {
       // If you opted-in for the New Architecture, we load the native entry point for this app.
       load()

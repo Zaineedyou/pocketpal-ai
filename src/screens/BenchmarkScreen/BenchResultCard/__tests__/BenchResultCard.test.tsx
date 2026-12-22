@@ -104,6 +104,20 @@ describe('BenchResultCard', () => {
     expect(getByText(/4 GB \/ 8 GB/)).toBeTruthy();
   });
 
+  it('shows All instead of the native full-offload sentinel', () => {
+    const {getByText} = render(
+      <BenchResultCard
+        result={{
+          ...mockResult,
+          initSettings: {...mockResult.initSettings!, n_gpu_layers: -2},
+        }}
+        onDelete={mockOnDelete}
+        onShare={mockOnShare}
+      />,
+    );
+    expect(getByText(/GPU Layers: All/)).toBeTruthy();
+  });
+
   it('formats different durations correctly', () => {
     // Test with milliseconds
     const shortResult = {...mockResult, wallTimeMs: 500};

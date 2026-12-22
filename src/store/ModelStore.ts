@@ -37,6 +37,11 @@ import {checkGpuSupport} from '../utils/deviceCapabilities';
 import {resolveDeviceSelection} from '../utils/deviceSelection';
 import {LOAD_LAZY_MODE, lazyTensorNames} from '../utils/lazyTensors';
 import {
+  initExperimentalVulkanModel,
+  validateExperimentalVulkanSelection,
+} from '../utils/vulkanModelInit';
+import type {ExperimentalVulkanSelection} from '../utils/vulkanModelInit';
+import {
   deepMerge,
   getSHA256Hash,
   hfAsModel,
@@ -251,6 +256,8 @@ const readTensorTailBytes = async (
   }
 };
 
+class RecoverySuperseded extends Error {}
+
 class ModelStore {
   models: Model[] = [];
   version: number | undefined = undefined; // Persisted version
@@ -275,6 +282,13 @@ class ModelStore {
 
   // Unified context initialization parameters
   contextInitParams: ContextInitParams = createDefaultContextInitParams();
+
+  // Optional opt-in; old installations retain their existing device selection.
+  experimentalVulkanSelection: ExperimentalVulkanSelection | undefined =
+    undefined;
+  lastVulkanFallbackReason: string | null = null;
+  private experimentalVulkanRevision = 0;
+  private activeExperimentalVulkanRevision = 0;
 
   max_threads: number = 4; // Will be set in constructor
 
@@ -313,6 +327,12 @@ class ModelStore {
   // waits for it to end before freeing the context.
   private generationSlot = new GenerationSlot();
   private isReleasingContext = false;
+  private recoveryPending = false;
+  private contextIntentRevision = 0;
+  private activeContextDecodeErrorHandler?: (
+    ctx: LlamaContext,
+    error: unknown,
+  ) => void;
 
   // Mutex to serialize model load/release operations to prevent memory leaks
   private contextOperationMutex: Promise<void> = Promise.resolve();
@@ -351,12 +371,22 @@ class ModelStore {
   constructor() {
     makeAutoObservable<
       ModelStore,
-      'postCompletionProbeFor' | 'generationSlot' | 'isReleasingContext'
+      | 'postCompletionProbeFor'
+      | 'generationSlot'
+      | 'isReleasingContext'
+      | 'recoveryPending'
+      | 'contextIntentRevision'
+      | 'activeContextDecodeErrorHandler'
     >(this, {
       postCompletionProbeFor: false,
       generationSlot: false,
       isReleasingContext: false,
+      recoveryPending: false,
+      contextIntentRevision: false,
+      activeContextDecodeErrorHandler: false,
+      reportExternalDecodeError: false,
       isGenerationBusy: false,
+      isExperimentalVulkanContextStale: computed,
       activeModel: computed,
       activeModelCaps: computed({equals: comparer.structural}),
       activeSamplerDefaults: computed,
@@ -375,6 +405,8 @@ class ModelStore {
         'rulesVersion',
         'useAutoRelease',
         'contextInitParams',
+        'experimentalVulkanSelection',
+        'lastVulkanFallbackReason',
         'lastUsedModelId',
         'wasAutoReleased',
         'lastAutoReleasedModelId',
@@ -553,6 +585,29 @@ class ModelStore {
       };
     });
   };
+
+  setExperimentalVulkanSelection = (
+    selection: ExperimentalVulkanSelection | undefined,
+  ) => {
+    if (selection) {
+      validateExperimentalVulkanSelection(selection);
+      if (Platform.OS !== 'android') {
+        throw new Error('Experimental Vulkan selection is Android only');
+      }
+    }
+    runInAction(() => {
+      this.contextIntentRevision += 1;
+      this.experimentalVulkanSelection = selection ? {...selection} : undefined;
+      this.experimentalVulkanRevision += 1;
+      this.lastVulkanFallbackReason = null;
+    });
+  };
+
+  get isExperimentalVulkanContextStale(): boolean {
+    return (
+      this.activeExperimentalVulkanRevision !== this.experimentalVulkanRevision
+    );
+  }
 
   setImageMaxTokens = (image_max_tokens: number) => {
     runInAction(() => {
@@ -1459,6 +1514,15 @@ class ModelStore {
     if (this.activeModelId) {
       const model = this.models.find(m => m.id === this.activeModelId);
       if (model) {
+        if (
+          this.experimentalVulkanSelection &&
+          this.lastVulkanFallbackReason !== null &&
+          !this.context?.gpu
+        ) {
+          runInAction(() => {
+            this.experimentalVulkanRevision += 1;
+          });
+        }
         await this.initContext(model);
       }
     }
@@ -2352,6 +2416,7 @@ class ModelStore {
    * failure paths or chat / header / sheet inits will stay rejected.
    */
   enterBenchmarkMode = async (): Promise<void> => {
+    this.contextIntentRevision += 1;
     runInAction(() => {
       this.benchmarkActive = true;
     });
@@ -2413,6 +2478,7 @@ class ModelStore {
     // Mark intent immediately - this is the "last-one-wins" tracking
     // If another model is requested while we're showing an Alert, their
     // pendingModelId will overwrite ours and we'll detect it later
+    this.contextIntentRevision += 1;
     this.pendingModelId = model.id;
 
     // Set loading state immediately for UI feedback
@@ -2483,7 +2549,13 @@ class ModelStore {
         }
 
         // Skip if already loaded
-        if (this.activeModelId === model.id && this.context) {
+        if (
+          this.activeModelId === model.id &&
+          this.context &&
+          this.engine &&
+          this.activeExperimentalVulkanRevision ===
+            this.experimentalVulkanRevision
+        ) {
           console.log(
             `[ModelStore] Model "${model.name}" is already loaded, skipping`,
           );
@@ -2491,7 +2563,12 @@ class ModelStore {
         }
 
         // Release existing context
-        await this._releaseContextInternal();
+        await this._releaseContextInternal(
+          false,
+          Boolean(this.experimentalVulkanSelection) ||
+            this.activeExperimentalVulkanRevision !==
+              this.experimentalVulkanRevision,
+        );
 
         // Small delay for native cleanup before loading next model
         await new Promise(resolve => setTimeout(resolve, 100));
@@ -2533,7 +2610,9 @@ class ModelStore {
     isMultimodalInit: boolean = false,
     projectionModel?: Model,
     draftConfig?: DraftConfig,
+    recovery?: {reason: string; isCurrent: () => boolean},
   ): Promise<LlamaContext> {
+    if (recovery && !recovery.isCurrent()) throw new RecoverySuperseded();
     const filePath = await this.getModelFullPath(model);
     if (!filePath) {
       throw new Error('Model path is undefined');
@@ -2546,28 +2625,71 @@ class ModelStore {
 
     // Get all effective initialization settings BEFORE try block
     // so they're available for error reporting if initialization fails
-    const effectiveSettings = await this.getEffectiveContextInitParams(
+    let effectiveSettings = await this.getEffectiveContextInitParams(
       filePath,
       draftConfig,
     );
+    if (recovery && !recovery.isCurrent()) throw new RecoverySuperseded();
+    const experimentalSelection = this.experimentalVulkanSelection
+      ? {...this.experimentalVulkanSelection}
+      : undefined;
+    const experimentalRevision = this.experimentalVulkanRevision;
+    let pendingExperimentalContext: LlamaContext | undefined;
+    let superseded = false;
 
     try {
-      // Create properly versioned ContextInitParams
-      const contextInitParams = createContextInitParams(effectiveSettings);
-
       const t0 = Date.now();
-      const ctx = await initLlama(
-        {
-          model: filePath,
-          ...effectiveSettings, // Use effectiveSettings without version for llama.rn
-          use_progress_callback: true,
-        },
-        (_progress: number) => {
-          //console.log('progress: ', _progress);
-        },
-      );
+      const params: ContextParams = {
+        model: filePath,
+        ...effectiveSettings,
+        use_progress_callback: true,
+      };
+      const onProgress = (_progress: number) => {};
+      let ctx: LlamaContext;
+      let usesVulkan = false;
+      let vulkanLoadLog: Record<string, unknown> | undefined;
+      if (experimentalSelection) {
+        if (!recovery) {
+          runInAction(() => {
+            this.lastVulkanFallbackReason = null;
+          });
+        }
+        const result = await initExperimentalVulkanModel(
+          recovery
+            ? {...experimentalSelection, backend: 'cpu'}
+            : experimentalSelection,
+          params,
+          reason => {
+            runInAction(() => {
+              this.lastVulkanFallbackReason = reason;
+            });
+            console.warn('[PocketPalVulkan] fallback', reason);
+          },
+          onProgress,
+        );
+        ctx = result.context;
+        usesVulkan = result.backend === 'vulkan';
+        pendingExperimentalContext = ctx;
+        // eslint-disable-next-line @typescript-eslint/no-unused-vars
+        const {model: _model, ...actualSettings} = result.params;
+        effectiveSettings = actualSettings;
+        vulkanLoadLog = {
+          requestedBackend: experimentalSelection.backend,
+          backend: result.backend,
+          devices: result.context.devices,
+          requestedGpuLayers: experimentalSelection.layers,
+          gpuLayersParameter: result.params.n_gpu_layers,
+          loadTimeMs: result.loadTimeMs,
+          fallbackReason: recovery?.reason ?? result.fallbackReason ?? null,
+        };
+      } else {
+        ctx = await initLlama(params, onProgress);
+      }
       const t1 = Date.now();
       console.log('init time: ', t1 - t0);
+
+      // Record the parameters actually used after a possible CPU retry.
+      const contextInitParams = createContextInitParams(effectiveSettings);
 
       await this.updateModelStopTokens(ctx, model);
 
@@ -2583,7 +2705,9 @@ class ModelStore {
           // Apply effective value: clamp image_max_tokens to n_ctx
           const success = await ctx.initMultimodal({
             path: mmProjPath,
-            use_gpu: !this.contextInitParams.no_gpu_devices,
+            use_gpu: experimentalSelection
+              ? !effectiveSettings.no_gpu_devices
+              : !this.contextInitParams.no_gpu_devices,
             image_max_tokens: Math.min(
               this.contextInitParams.image_max_tokens ?? 512,
               this.contextInitParams.n_ctx,
@@ -2612,14 +2736,46 @@ class ModelStore {
         }
       }
 
+      if (recovery && !recovery.isCurrent()) {
+        throw new RecoverySuperseded();
+      }
+
+      const onDecodeError = usesVulkan
+        ? (error: unknown) =>
+            this.scheduleVulkanRecovery(ctx, model, error, {
+              mmProjPath,
+              isMultimodalInit,
+              projectionModel,
+              draftConfig,
+            })
+        : undefined;
+      this.activeContextDecodeErrorHandler = onDecodeError
+        ? (failedCtx, error) => {
+            if (failedCtx === ctx) {
+              onDecodeError(error);
+            }
+          }
+        : undefined;
+
       runInAction(() => {
         this.context = ctx;
-        this.engine = new LocalCompletionEngine(ctx);
+        this.engine = new LocalCompletionEngine(ctx, usesVulkan, onDecodeError);
         this.activeRemoteBinding = undefined;
         this.activeContextSettings = contextInitParams;
+        this.activeExperimentalVulkanRevision = experimentalRevision;
+        if (recovery) {
+          this.lastVulkanFallbackReason = recovery.reason;
+        }
         this.setActiveModel(model.id);
         this.pendingModelId = null;
       });
+      pendingExperimentalContext = undefined;
+      if (vulkanLoadLog) {
+        console.info(
+          '[PocketPalVulkan] model_load',
+          JSON.stringify(vulkanLoadLog),
+        );
+      }
 
       try {
         const loadedBytes = getModelMemoryRequirement(
@@ -2660,6 +2816,33 @@ class ModelStore {
 
       return ctx;
     } catch (error) {
+      if (pendingExperimentalContext) {
+        try {
+          await pendingExperimentalContext.release();
+        } catch (releaseError) {
+          console.error(
+            '[PocketPalVulkan] context cleanup failed',
+            releaseError,
+          );
+          if (recovery) {
+            // Keep ownership so the next load must release this context first.
+            runInAction(() => {
+              this.context = pendingExperimentalContext;
+              this.engine = undefined;
+            });
+          }
+        }
+      }
+      if (error instanceof RecoverySuperseded) {
+        superseded = true;
+        if (!this.context) {
+          runInAction(() => {
+            this.isMultimodalActive = false;
+            this.activeProjectionModelId = undefined;
+          });
+        }
+        throw error;
+      }
       console.error(
         `Failed to initialize model context for "${model.name}" (${model.id}):`,
         error,
@@ -2679,15 +2862,106 @@ class ModelStore {
 
       throw error;
     } finally {
-      runInAction(() => {
-        this.lastUsedModelId = model.id;
-      });
+      if (!superseded) {
+        runInAction(() => {
+          this.lastUsedModelId = model.id;
+        });
+      }
     }
   }
+
+  reportExternalDecodeError = (ctx: LlamaContext, error: unknown): void => {
+    this.activeContextDecodeErrorHandler?.(ctx, error);
+  };
+
+  /** Queue recovery without waiting for the lease held by the failing call. */
+  private scheduleVulkanRecovery = (
+    ctx: LlamaContext,
+    model: Model,
+    error: unknown,
+    config: {
+      mmProjPath?: string;
+      isMultimodalInit: boolean;
+      projectionModel?: Model;
+      draftConfig?: DraftConfig;
+    },
+  ) => {
+    const message =
+      error instanceof Error ? error.message : String(error ?? '');
+    const isFatalVulkanDecode =
+      /^RNLLAMA_FATAL_DECODE status=-(?:[2-9]|[1-9]\d+)(?:\b|:|$)/.test(
+        message,
+      ) || /(?:^|\b)(?:vk::\w*Error|ggml_vulkan:)/.test(message);
+    if (!isFatalVulkanDecode) return;
+    const lease = this.generationSlot.activeSnapshot();
+    if (
+      !lease ||
+      lease.signal.aborted ||
+      this.recoveryPending ||
+      this.context !== ctx
+    )
+      return;
+
+    const intent = this.contextIntentRevision;
+    const settings = JSON.stringify(toJS(this.contextInitParams));
+    const reason = `vulkan_context_decode_failed: ${message}`;
+    const isCurrent = (released: boolean) =>
+      this.contextIntentRevision === intent &&
+      !lease.signal.aborted &&
+      !this.benchmarkActive &&
+      this.pendingModelId === null &&
+      this.activeModelId === model.id &&
+      this.models.some(item => item.id === model.id) &&
+      (!config.projectionModel ||
+        this.models.some(item => item.id === config.projectionModel?.id)) &&
+      (!pairedDraftModel(config.draftConfig) ||
+        this.models.some(
+          item => item.id === pairedDraftModel(config.draftConfig)?.id,
+        )) &&
+      JSON.stringify(toJS(this.contextInitParams)) === settings &&
+      (released ? this.context === undefined : this.context === ctx);
+
+    runInAction(() => {
+      this.lastVulkanFallbackReason = reason;
+    });
+    console.warn('[PocketPalVulkan] recovery_requested', reason);
+    this.recoveryPending = true;
+    const op = this.contextOperationMutex.then(async () => {
+      await lease.ended;
+      if (!isCurrent(false)) return;
+      await this._releaseContextInternal(false, true);
+      if (!isCurrent(true)) return;
+      await this.proceedWithInitialization(
+        model,
+        config.mmProjPath,
+        config.isMultimodalInit,
+        config.projectionModel,
+        config.draftConfig,
+        {reason, isCurrent: () => isCurrent(true)},
+      );
+      console.warn('[PocketPalVulkan] fallback', reason);
+    });
+    this.contextOperationMutex = op
+      .catch(recoveryError => {
+        if (!(recoveryError instanceof RecoverySuperseded)) {
+          console.error('[PocketPalVulkan] recovery failed', recoveryError);
+        }
+      })
+      .finally(() => {
+        if (this.context === ctx) {
+          // A failed or superseded recovery must not grant the failed engine.
+          runInAction(() => {
+            this.engine = undefined;
+          });
+        }
+        this.recoveryPending = false;
+      });
+  };
 
   /** Internal release - caller must already hold the mutex. */
   private _releaseContextInternal = async (
     clearActiveModel: boolean = false,
+    requireReleaseSuccess: boolean = false,
   ) => {
     console.log('attempt to release');
     chatSessionStore.exitEditMode();
@@ -2699,13 +2973,16 @@ class ModelStore {
         app: this.appState,
       });
       await this.generationSlot.abortActive();
-      return await this.releaseEngine(clearActiveModel);
+      return await this.releaseEngine(clearActiveModel, requireReleaseSuccess);
     } finally {
       this.isReleasingContext = false;
     }
   };
 
-  private releaseEngine = async (clearActiveModel: boolean) => {
+  private releaseEngine = async (
+    clearActiveModel: boolean,
+    requireReleaseSuccess: boolean = false,
+  ) => {
     if (!this.context) {
       // For remote models or deletion scenarios, clear engine and state
       if (this.engine || clearActiveModel) {
@@ -2733,6 +3010,7 @@ class ModelStore {
       return 'Remote engine cleared';
     }
 
+    let releaseSucceeded = false;
     try {
       if (this.isMultimodalActive) {
         console.log('Releasing multimodal context first');
@@ -2756,41 +3034,48 @@ class ModelStore {
 
       // Then release the main context
       await this.context.release();
+      releaseSucceeded = true;
       console.log('released');
     } catch (error) {
       console.error('Error during context release:', error);
+      if (requireReleaseSuccess) {
+        throw error;
+      }
     } finally {
-      runInAction(() => {
-        this.context = undefined;
-        this.engine = undefined;
-        this.activeRemoteBinding = undefined;
-        this.activeContextSettings = undefined;
-        this.loadedModelBytes = undefined;
-        // Ensure multimodal state is cleared even if something went wrong above
-        this.isMultimodalActive = false;
-        this.activeProjectionModelId = undefined;
-        // Clear active model if requested (for deletion scenarios)
-        if (clearActiveModel) {
-          this.activeModelId = undefined;
-        }
-      });
-
-      // Update availableMemoryCeiling after release (clean state)
-      try {
-        const availableBytes = await NativeHardwareInfo.getAvailableMemory();
+      if (!requireReleaseSuccess || releaseSucceeded) {
+        this.activeContextDecodeErrorHandler = undefined;
         runInAction(() => {
-          if (
-            this.availableMemoryCeiling === undefined ||
-            availableBytes > this.availableMemoryCeiling
-          ) {
-            this.availableMemoryCeiling = availableBytes;
+          this.context = undefined;
+          this.engine = undefined;
+          this.activeRemoteBinding = undefined;
+          this.activeContextSettings = undefined;
+          this.loadedModelBytes = undefined;
+          // Ensure multimodal state is cleared even if something went wrong above
+          this.isMultimodalActive = false;
+          this.activeProjectionModelId = undefined;
+          // Clear active model if requested (for deletion scenarios)
+          if (clearActiveModel) {
+            this.activeModelId = undefined;
           }
         });
-      } catch (error) {
-        console.warn(
-          '[ModelStore] Failed to update availableMemoryCeiling:',
-          error,
-        );
+
+        // Update availableMemoryCeiling after release (clean state)
+        try {
+          const availableBytes = await NativeHardwareInfo.getAvailableMemory();
+          runInAction(() => {
+            if (
+              this.availableMemoryCeiling === undefined ||
+              availableBytes > this.availableMemoryCeiling
+            ) {
+              this.availableMemoryCeiling = availableBytes;
+            }
+          });
+        } catch (error) {
+          console.warn(
+            '[ModelStore] Failed to update availableMemoryCeiling:',
+            error,
+          );
+        }
       }
     }
     return 'Context released successfully';
@@ -2798,6 +3083,7 @@ class ModelStore {
 
   /** Acquires mutex before releasing context. */
   releaseContext = async (clearActiveModel: boolean = false) => {
+    this.contextIntentRevision += 1;
     const operationPromise = this.contextOperationMutex.then(async () => {
       return this._releaseContextInternal(clearActiveModel);
     });
@@ -3686,7 +3972,9 @@ class ModelStore {
   }
 
   private grantableEngine = (): CompletionEngine | null =>
-    this.isReleasingContext ? null : (this.engine ?? null);
+    this.isReleasingContext || this.recoveryPending
+      ? null
+      : (this.engine ?? null);
 
   /**
    * Get compatible projection models for a given LLM
@@ -4144,7 +4432,7 @@ class ModelStore {
         completionParamsWithAppProps,
       );
 
-      const completionPromise = context.completion(
+      const completionPromise = lease.engine.completion(
         cleanCompletionParams,
         data => {
           if (data.token) {

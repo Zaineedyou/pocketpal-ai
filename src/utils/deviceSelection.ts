@@ -10,7 +10,7 @@ import {getBackendDevicesInfo, NativeBackendDeviceInfo} from 'llama.rn';
  * Device option for UI selection
  */
 export interface DeviceOption {
-  id: 'auto' | 'gpu' | 'hexagon' | 'cpu';
+  id: 'auto' | 'gpu' | 'hexagon' | 'cpu' | 'vulkan';
   label: string;
   description: string;
   devices?: string[]; // undefined for auto-select or CPU
@@ -31,6 +31,15 @@ export async function getAvailableDevices(): Promise<
 > {
   try {
     const devices = await getBackendDevicesInfo();
+    if (
+      Platform.OS === 'android' &&
+      devices?.some(device => device.backend?.toLowerCase() === 'vulkan')
+    ) {
+      console.info(
+        '[PocketPalVulkan] backend_devices',
+        JSON.stringify(devices),
+      );
+    }
     return devices || [];
   } catch (error) {
     console.warn('Failed to get backend devices info:', error);
@@ -128,7 +137,9 @@ export async function getDeviceOptions(): Promise<DeviceOption[]> {
   // Android: Build options based on available devices
   const devices = await getAvailableDevices();
   const hexagonDevice = selectHexagonDevice(devices);
-  const gpuDev = devices.find(d => d.type === 'gpu');
+  const gpuDev = devices.find(
+    d => d.type === 'gpu' && d.backend?.toLowerCase() !== 'vulkan',
+  );
 
   // Option 1: CPU (always available, recommended for reliability)
   // CPU supports all flash attention types
@@ -314,7 +325,9 @@ export async function isHexagonAvailable(): Promise<boolean> {
  */
 export async function isGpuAvailable(): Promise<boolean> {
   const devices = await getAvailableDevices();
-  return devices.some(d => d.type === 'gpu');
+  return devices.some(
+    d => d.type === 'gpu' && d.backend?.toLowerCase() !== 'vulkan',
+  );
 }
 
 /**

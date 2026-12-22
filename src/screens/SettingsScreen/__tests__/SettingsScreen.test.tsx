@@ -1,6 +1,7 @@
 import React from 'react';
 import {getBackendDevicesInfo} from 'llama.rn';
-import {Platform, Keyboard} from 'react-native';
+import NativeHardwareInfo from '../../../specs/NativeHardwareInfo';
+import {Platform, Keyboard, Dimensions} from 'react-native';
 import {runInAction} from 'mobx';
 import {Divider} from 'react-native-paper';
 
@@ -12,6 +13,7 @@ import {
 } from '../../../../jest/test-utils';
 
 import {SettingsScreen} from '../SettingsScreen';
+import {CacheTypeMenuRow} from '../CacheTypeMenuRow';
 
 import {
   modelStore,
@@ -46,6 +48,272 @@ describe('SettingsScreen', () => {
     // Clean up any remaining timers
     jest.runOnlyPendingTimers();
     jest.useRealTimers();
+  });
+
+  describe('experimental Vulkan controls', () => {
+    const gpuInfo = NativeHardwareInfo.getGPUInfo as jest.Mock;
+    const discover = getBackendDevicesInfo as jest.Mock;
+    let originalOS: typeof Platform.OS;
+    let previousGpuInfo: ReturnType<jest.Mock['getMockImplementation']>;
+    let previousDevices: ReturnType<jest.Mock['getMockImplementation']>;
+    let previousContextInitParams: typeof modelStore.contextInitParams;
+
+    const vulkanInfo = {
+      loaderAvailable: true,
+      available: true,
+      reason: '',
+      devices: [
+        {
+          name: 'Mali-G925-Immortalis MC11',
+          apiVersion: '1.3.278',
+          vendorId: 5045,
+          deviceId: 3627024400,
+          driverVersion: 205524992,
+          driverInfo: 'v1.r49p1',
+          computeQueue: true,
+          storageBuffer16BitAccess: true,
+        },
+      ],
+    };
+
+    beforeEach(() => {
+      originalOS = Platform.OS;
+      previousGpuInfo = gpuInfo.getMockImplementation();
+      previousDevices = discover.getMockImplementation();
+      previousContextInitParams = {...modelStore.contextInitParams};
+      Platform.OS = 'android';
+      gpuInfo.mockResolvedValue({hasAdreno: false, vulkan: vulkanInfo});
+      discover.mockResolvedValue([
+        {backend: 'Vulkan', type: 'igpu', deviceName: 'Vulkan0'},
+        {backend: 'CPU', type: 'cpu', deviceName: 'CPU'},
+      ]);
+      runInAction(() => {
+        modelStore.experimentalVulkanSelection = undefined;
+        modelStore.lastVulkanFallbackReason = null;
+      });
+    });
+
+    afterEach(() => {
+      Platform.OS = originalOS;
+      gpuInfo.mockReset();
+      discover.mockReset();
+      if (previousGpuInfo) gpuInfo.mockImplementation(previousGpuInfo);
+      if (previousDevices) discover.mockImplementation(previousDevices);
+      runInAction(() => {
+        modelStore.experimentalVulkanSelection = undefined;
+        modelStore.lastVulkanFallbackReason = null;
+        modelStore.contextInitParams = previousContextInitParams;
+      });
+    });
+
+    it('offers Vulkan, Auto and discrete layers while showing detected hardware', async () => {
+      const {getByTestId, getByText} = render(<SettingsScreen />, {
+        withSafeArea: true,
+        withNavigation: true,
+      });
+      await waitFor(() =>
+        expect(getByTestId('device-option-vulkan')).toBeTruthy(),
+      );
+      expect(getByTestId('device-option-auto')).toBeTruthy();
+      expect(getByTestId('vulkan-device-details-0').props.children).toContain(
+        'Mali-G925-Immortalis MC11',
+      );
+      expect(getByText(/Vulkan 1\.3\.278/)).toBeTruthy();
+      act(() => fireEvent.press(getByTestId('device-option-vulkan')));
+      expect(
+        modelStore.setExperimentalVulkanSelection,
+      ).toHaveBeenLastCalledWith({
+        backend: 'vulkan',
+        layers: 'all',
+      });
+      await waitFor(() => expect(getByTestId('vulkan-layers-24')).toBeTruthy());
+      act(() => fireEvent.press(getByTestId('vulkan-layers-24')));
+      expect(
+        modelStore.setExperimentalVulkanSelection,
+      ).toHaveBeenLastCalledWith({
+        backend: 'vulkan',
+        layers: 24,
+      });
+      act(() => fireEvent.press(getByTestId('device-option-auto')));
+      expect(
+        modelStore.setExperimentalVulkanSelection,
+      ).toHaveBeenLastCalledWith({
+        backend: 'auto',
+        layers: 24,
+      });
+      act(() => fireEvent.press(getByTestId('device-option-cpu')));
+      expect(
+        modelStore.setExperimentalVulkanSelection,
+      ).toHaveBeenLastCalledWith({
+        backend: 'cpu',
+        layers: 24,
+      });
+    });
+
+    it.each([0, 8, 16, 24, 32, 'all'] as const)(
+      'selects and displays Vulkan GPU layers %s',
+      async layers => {
+        const {getByTestId} = render(<SettingsScreen />, {
+          withSafeArea: true,
+          withNavigation: true,
+        });
+        await waitFor(() =>
+          expect(getByTestId('device-option-vulkan')).toBeTruthy(),
+        );
+        act(() => fireEvent.press(getByTestId('device-option-vulkan')));
+        if (layers === 'all') {
+          act(() => fireEvent.press(getByTestId('vulkan-layers-24')));
+        }
+        const target = `vulkan-layers-${layers}`;
+        await waitFor(() => expect(getByTestId(target)).toBeTruthy());
+        const previousCalls = (
+          modelStore.setExperimentalVulkanSelection as jest.Mock
+        ).mock.calls.length;
+        act(() => fireEvent.press(getByTestId(target)));
+        expect(modelStore.setExperimentalVulkanSelection).toHaveBeenCalledTimes(
+          previousCalls + 1,
+        );
+        expect(
+          modelStore.setExperimentalVulkanSelection,
+        ).toHaveBeenLastCalledWith({backend: 'vulkan', layers});
+        expect(modelStore.experimentalVulkanSelection).toEqual({
+          backend: 'vulkan',
+          layers,
+        });
+        expect(getByTestId(target).props.accessibilityState.checked).toBe(true);
+      },
+    );
+
+    it('disables explicit Vulkan when the loader is unavailable', async () => {
+      gpuInfo.mockResolvedValue({
+        hasAdreno: false,
+        vulkan: {
+          ...vulkanInfo,
+          loaderAvailable: false,
+          available: false,
+          reason: 'loader_unavailable',
+        },
+      });
+      const {getByTestId, getByText} = render(<SettingsScreen />, {
+        withSafeArea: true,
+        withNavigation: true,
+      });
+      await waitFor(() =>
+        expect(
+          getByTestId('device-option-vulkan').props.accessibilityState.disabled,
+        ).toBe(true),
+      );
+      expect(getByText(/Vulkan unavailable: loader_unavailable/)).toBeTruthy();
+      act(() => fireEvent.press(getByTestId('device-option-vulkan')));
+      expect(modelStore.setExperimentalVulkanSelection).not.toHaveBeenCalled();
+    });
+
+    it('allows Flash Attention for Vulkan and keeps OpenCL restricted', async () => {
+      discover.mockResolvedValue([
+        {backend: 'Vulkan', type: 'igpu', deviceName: 'Vulkan0'},
+        {backend: 'OpenCL', type: 'gpu', deviceName: 'Adreno'},
+        {backend: 'CPU', type: 'cpu', deviceName: 'CPU'},
+      ]);
+      const {getByTestId, getByText, queryByText} = render(<SettingsScreen />, {
+        withSafeArea: true,
+        withNavigation: true,
+      });
+      await waitFor(() =>
+        expect(getByTestId('device-option-vulkan')).toBeTruthy(),
+      );
+      fireEvent.press(getByText('Advanced Settings'));
+      act(() => fireEvent.press(getByTestId('device-option-vulkan')));
+      expect(
+        getByTestId('flash-attention-on').props.accessibilityState.disabled,
+      ).toBeFalsy();
+      expect(
+        queryByText(l10n.en.settings.flashAttentionAndroidDescription),
+      ).toBeNull();
+      act(() => fireEvent.press(getByTestId('flash-attention-on')));
+      expect(modelStore.setFlashAttnType).toHaveBeenLastCalledWith('on');
+      act(() => fireEvent.press(getByTestId('device-option-gpu')));
+      expect(modelStore.setDevices).toHaveBeenLastCalledWith(['Adreno']);
+      expect(modelStore.setFlashAttnType).toHaveBeenLastCalledWith('off');
+      act(() => {
+        runInAction(() => {
+          modelStore.experimentalVulkanSelection = undefined;
+          modelStore.contextInitParams.devices = ['Adreno'];
+        });
+      });
+      expect(
+        getByTestId('flash-attention-on').props.accessibilityState.disabled,
+      ).toBe(true);
+    });
+
+    it('retains legacy OpenCL selection alongside Vulkan', async () => {
+      discover.mockResolvedValue([
+        {backend: 'Vulkan', type: 'igpu', deviceName: 'Vulkan0'},
+        {backend: 'OpenCL', type: 'gpu', deviceName: 'Adreno'},
+        {backend: 'CPU', type: 'cpu', deviceName: 'CPU'},
+      ]);
+      const {getByTestId} = render(<SettingsScreen />, {
+        withSafeArea: true,
+        withNavigation: true,
+      });
+      await waitFor(() =>
+        expect(getByTestId('device-option-vulkan')).toBeTruthy(),
+      );
+      act(() => fireEvent.press(getByTestId('device-option-vulkan')));
+      act(() => fireEvent.press(getByTestId('device-option-gpu')));
+      expect(
+        modelStore.setExperimentalVulkanSelection,
+      ).toHaveBeenLastCalledWith(undefined);
+      expect(modelStore.setDevices).toHaveBeenLastCalledWith(['Adreno']);
+    });
+
+    it('derives KV-cache compatibility from experimental Vulkan selection instead of stale OpenCL devices', async () => {
+      discover.mockResolvedValue([
+        {backend: 'Vulkan', type: 'igpu', deviceName: 'Vulkan0'},
+        {backend: 'OpenCL', type: 'gpu', deviceName: 'Adreno'},
+        {backend: 'CPU', type: 'cpu', deviceName: 'CPU'},
+      ]);
+      runInAction(() => {
+        modelStore.contextInitParams.devices = ['Adreno'];
+        modelStore.contextInitParams.flash_attn_type = 'on';
+        modelStore.experimentalVulkanSelection = {
+          backend: 'vulkan',
+          layers: 'all',
+        };
+      });
+      const {getByTestId, getByText, UNSAFE_getAllByType} = render(
+        <SettingsScreen />,
+        {
+          withSafeArea: true,
+          withNavigation: true,
+        },
+      );
+      await waitFor(() =>
+        expect(getByTestId('device-option-vulkan')).toBeTruthy(),
+      );
+      fireEvent.press(getByText('Advanced Settings'));
+      await waitFor(() => {
+        const vRow = UNSAFE_getAllByType(CacheTypeMenuRow).find(
+          node => node.props.testID === 'value-cache-type-button',
+        );
+        expect(
+          vRow?.props.options.find((o: any) => o.value === 'q8_0')?.disabled,
+        ).toBe(false);
+      });
+
+      act(() => {
+        runInAction(() => {
+          modelStore.experimentalVulkanSelection = undefined;
+        });
+      });
+      await waitFor(() => {
+        const vRow = UNSAFE_getAllByType(CacheTypeMenuRow).find(
+          node => node.props.testID === 'value-cache-type-button',
+        );
+        expect(
+          vRow?.props.options.find((o: any) => o.value === 'q8_0')?.disabled,
+        ).toBe(true);
+      });
+    });
   });
 
   it.each(['HTP*', 'HTP99'])(
@@ -493,6 +761,22 @@ describe('SettingsScreen', () => {
       await waitFor(() => {
         expect(getByText('mtp-Qwen3.5-4B-Q4_0')).toBeTruthy();
       });
+    });
+
+    it('keeps the draft model menu within the window for long labels', async () => {
+      setupDraftModels();
+      const {getByTestId, getByText, UNSAFE_getAllByType} = render(
+        <SettingsScreen />,
+        {withSafeArea: true, withNavigation: true},
+      );
+      await openSpeculative(getByTestId, getByText);
+      openMenu(getByTestId('speculative-draft-model-picker'));
+      const menu = UNSAFE_getAllByType(Menu).find(
+        (candidate: any) => candidate.props.visible,
+      );
+      const width = Dimensions.get('window').width;
+      expect(menu?.props.anchor.x).toBe(width - 16);
+      expect(menu?.props.style.width).toBe(width - 32);
     });
 
     it('picking None clears the draft model (undefined)', async () => {

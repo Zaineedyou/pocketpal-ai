@@ -4,7 +4,11 @@ import {View, ScrollView} from 'react-native';
 
 import {observer} from 'mobx-react';
 import {JinjaFormattedChatResult} from 'llama.rn';
-import {CompletionParams} from '../../../../utils/completionTypes';
+import {
+  CompletionParams,
+  CompletionStreamData,
+} from '../../../../utils/completionTypes';
+import {stopQuietly} from '../../../../utils/stopQuietly';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {SafeAreaView} from 'react-native-safe-area-context';
 import {
@@ -26,6 +30,7 @@ import {useTheme} from '../../../../hooks';
 import {createStyles} from './styles';
 
 import {modelStore} from '../../../../store';
+import type {GenerationLease} from '../../../../store/generationLease';
 
 import {Model, ChatMessage} from '../../../../utils/types';
 
@@ -218,6 +223,23 @@ export const TestCompletionScreen: React.FC = observer(() => {
     Clipboard.setString(text);
   };
 
+  const completeWithLease = async (
+    params: CompletionParams,
+    onToken: (data: CompletionStreamData) => void,
+  ) => {
+    const lease = await modelStore.acquireGeneration();
+    if (!lease) throw new Error('Model is not loaded');
+    const onAbort = () => stopQuietly(() => lease.engine.stopCompletion());
+    try {
+      if (lease.signal.aborted) throw new Error('Generation was cancelled');
+      lease.signal.addEventListener('abort', onAbort, {once: true});
+      return await lease.engine.completion(params, onToken);
+    } finally {
+      lease.signal.removeEventListener('abort', onAbort);
+      lease.end();
+    }
+  };
+
   /**
    * Tests the chat completion API using messages format
    *
@@ -256,14 +278,11 @@ export const TestCompletionScreen: React.FC = observer(() => {
         enable_thinking: enableThinking,
       };
 
-      const result = await modelStore.engine.completion(
-        completionParams,
-        data => {
-          if (data.token) {
-            setTokenBuffer(prev => prev + data.token);
-          }
-        },
-      );
+      const result = await completeWithLease(completionParams, data => {
+        if (data.token) {
+          setTokenBuffer(prev => prev + data.token);
+        }
+      });
 
       setResults(prev => ({
         ...prev,
@@ -316,14 +335,11 @@ export const TestCompletionScreen: React.FC = observer(() => {
         enable_thinking: enableThinking,
       };
 
-      const result = await modelStore.engine.completion(
-        completionParams,
-        data => {
-          if (data.token) {
-            setTokenBuffer(prev => prev + data.token);
-          }
-        },
-      );
+      const result = await completeWithLease(completionParams, data => {
+        if (data.token) {
+          setTokenBuffer(prev => prev + data.token);
+        }
+      });
 
       setResults(prev => ({
         ...prev,
@@ -377,17 +393,28 @@ export const TestCompletionScreen: React.FC = observer(() => {
     setCurrentTest('textCompletion');
     setTokenBuffer('');
 
+    let lease: GenerationLease | null = null;
+    const onAbort = () => {
+      const engine = lease?.engine;
+      if (engine) stopQuietly(() => engine.stopCompletion());
+    };
     try {
+      lease = await modelStore.acquireGeneration();
+      if (!lease || !modelStore.context) throw new Error('Model is not loaded');
+      if (lease.signal.aborted) throw new Error('Generation was cancelled');
+      const context = modelStore.context;
+      lease.signal.addEventListener('abort', onAbort, {once: true});
       // Get formatted chat using context's getFormattedChat
       let formattedChat: string | JinjaFormattedChatResult;
 
-      formattedChat = await modelStore.context.getFormattedChat(
+      formattedChat = await context.getFormattedChat(
         SAMPLE_CHAT_MESSAGES,
         null, // Use default template
         {
           jinja: useJinja,
         },
       );
+      if (lease.signal.aborted) throw new Error('Generation was cancelled');
 
       // Store formatted chat details for display
       if (typeof formattedChat !== 'string') {
@@ -418,14 +445,11 @@ export const TestCompletionScreen: React.FC = observer(() => {
         enable_thinking: enableThinking,
       };
 
-      const result = await modelStore.context.completion(
-        completionParams,
-        data => {
-          if (data.token) {
-            setTokenBuffer(prev => prev + data.token);
-          }
-        },
-      );
+      const result = await lease.engine.completion(completionParams, data => {
+        if (data.token) {
+          setTokenBuffer(prev => prev + data.token);
+        }
+      });
 
       setResults(prev => ({
         ...prev,
@@ -447,6 +471,8 @@ export const TestCompletionScreen: React.FC = observer(() => {
         },
       }));
     } finally {
+      lease?.signal.removeEventListener('abort', onAbort);
+      lease?.end();
       setIsRunning(false);
       setCurrentTest(null);
     }
@@ -505,14 +531,11 @@ export const TestCompletionScreen: React.FC = observer(() => {
         enable_thinking: enableThinking,
       };
 
-      const result = await modelStore.engine.completion(
-        completionParams,
-        data => {
-          if (data.token) {
-            setTokenBuffer(prev => prev + data.token);
-          }
-        },
-      );
+      const result = await completeWithLease(completionParams, data => {
+        if (data.token) {
+          setTokenBuffer(prev => prev + data.token);
+        }
+      });
 
       setResults(prev => ({
         ...prev,
@@ -579,14 +602,11 @@ export const TestCompletionScreen: React.FC = observer(() => {
         enable_thinking: enableThinking,
       };
 
-      const result = await modelStore.engine.completion(
-        completionParams,
-        data => {
-          if (data.token) {
-            setTokenBuffer(prev => prev + data.token);
-          }
-        },
-      );
+      const result = await completeWithLease(completionParams, data => {
+        if (data.token) {
+          setTokenBuffer(prev => prev + data.token);
+        }
+      });
 
       setResults(prev => ({
         ...prev,
@@ -661,16 +681,13 @@ export const TestCompletionScreen: React.FC = observer(() => {
         enable_thinking: enableThinking,
       };
 
-      const result = await modelStore.engine.completion(
-        completionParams,
-        data => {
-          // Structured output streams via `content`; fall back to `token`.
-          const chunk = data.content || data.token || '';
-          if (chunk) {
-            setTokenBuffer(prev => prev + chunk);
-          }
-        },
-      );
+      const result = await completeWithLease(completionParams, data => {
+        // Structured output streams via `content`; fall back to `token`.
+        const chunk = data.content || data.token || '';
+        if (chunk) {
+          setTokenBuffer(prev => prev + chunk);
+        }
+      });
 
       setResults(prev => ({
         ...prev,
@@ -947,14 +964,11 @@ export const TestCompletionScreen: React.FC = observer(() => {
             enable_thinking: enableThinking,
           };
 
-          const result = await modelStore.engine.completion(
-            completionParams,
-            data => {
-              if (data.token) {
-                setTokenBuffer(prev => prev + data.token);
-              }
-            },
-          );
+          const result = await completeWithLease(completionParams, data => {
+            if (data.token) {
+              setTokenBuffer(prev => prev + data.token);
+            }
+          });
 
           _results.push({
             name: testCase.name,

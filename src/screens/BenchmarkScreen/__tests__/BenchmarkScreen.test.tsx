@@ -4,6 +4,7 @@ import {cloneDeep} from 'lodash';
 import {LlamaContext} from 'llama.rn';
 
 import {submitBenchmark} from '../../../api/benchmark';
+import {LocalCompletionEngine} from '../../../api/completionEngines';
 
 import {
   act,
@@ -40,6 +41,9 @@ describe('BenchmarkScreen', () => {
     modelStore.loadingModel = undefined;
     modelStore.activeModelId = undefined;
     modelStore.context = undefined;
+    modelStore.engine = new LocalCompletionEngine(
+      new LlamaContext(mockLlamaContextParams),
+    );
 
     // Ensure initContext has a resolved default implementation
     (modelStore.initContext as jest.Mock).mockReset?.();
@@ -124,9 +128,137 @@ describe('BenchmarkScreen', () => {
       // Verify selectModel was called
       expect(modelStore.selectModel).toHaveBeenCalledWith(modelToSelect);
     });
+
+    it.each([false, true])(
+      'reselecting the active model checks backend freshness (stale=%s)',
+      async needsReload => {
+        const model = modelStore.availableModels[0];
+        modelStore.activeModelId = model.id;
+        modelStore.context = new LlamaContext(mockLlamaContextParams);
+        const stale = jest
+          .spyOn(modelStore, 'isExperimentalVulkanContextStale', 'get')
+          .mockReturnValue(needsReload);
+        try {
+          const {getByText, getAllByText} = render(<BenchmarkScreen />);
+          await act(async () => {
+            fireEvent.press(getByText(model.name));
+          });
+          await act(async () =>
+            fireEvent.press(getAllByText(model.name).pop()!),
+          );
+          expect(modelStore.selectModel).toHaveBeenCalledTimes(
+            needsReload ? 1 : 0,
+          );
+        } finally {
+          stale.mockRestore();
+        }
+      },
+    );
   });
 
   describe('Benchmark Execution', () => {
+    it('keeps the current context when backend settings are current', async () => {
+      modelStore.activeModelId = modelStore.models[0].id;
+      const context = new LlamaContext(mockLlamaContextParams);
+      (context.bench as jest.Mock).mockResolvedValue({
+        speedPp: 100,
+        speedTg: 10,
+      });
+      modelStore.context = context;
+      const {getByTestId} = render(<BenchmarkScreen />);
+      fireEvent.press(getByTestId('start-test-button'));
+      await waitFor(() => expect(benchmarkStore.addResult).toHaveBeenCalled());
+      expect(modelStore.selectModel).not.toHaveBeenCalled();
+      expect(context.bench).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['ready', 'superseded', 'model-changed', 'no-context', 'failed'])(
+      'refreshes stale backend settings before starting (%s)',
+      async outcome => {
+        const model = modelStore.models[0];
+        modelStore.activeModelId = model.id;
+        const oldContext = new LlamaContext(mockLlamaContextParams);
+        const newContext = new LlamaContext(mockLlamaContextParams);
+        (newContext.bench as jest.Mock).mockResolvedValue({
+          speedPp: 100,
+          speedTg: 10,
+        });
+        modelStore.context = oldContext;
+        const stale = jest
+          .spyOn(modelStore, 'isExperimentalVulkanContextStale', 'get')
+          .mockReturnValue(true);
+        let finish!: () => void;
+        (modelStore.selectModel as jest.Mock).mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve, reject) => {
+              finish = () => {
+                if (outcome === 'failed') {
+                  modelStore.context = undefined;
+                  reject(new Error('Model initialization failed'));
+                  return;
+                }
+                modelStore.context =
+                  outcome === 'no-context' ? undefined : newContext;
+                if (outcome === 'model-changed') {
+                  modelStore.activeModelId = undefined;
+                }
+                stale.mockReturnValue(outcome === 'superseded');
+                resolve();
+              };
+            }),
+        );
+        const settings = modelStore.activeContextSettings;
+        try {
+          const {getByTestId} = render(<BenchmarkScreen />);
+          fireEvent.press(getByTestId('start-test-button'));
+          fireEvent.press(getByTestId('start-test-button'));
+          expect(modelStore.selectModel).toHaveBeenCalledTimes(1);
+          expect(modelStore.isGenerationBusy).toBe(false);
+          expect(oldContext.bench).not.toHaveBeenCalled();
+          await act(async () => finish());
+          expect(oldContext.bench).not.toHaveBeenCalled();
+          if (outcome === 'ready') {
+            await waitFor(() =>
+              expect(newContext.bench).toHaveBeenCalledTimes(1),
+            );
+            expect(benchmarkStore.addResult).toHaveBeenCalledTimes(1);
+          } else {
+            expect(newContext.bench).not.toHaveBeenCalled();
+            expect(benchmarkStore.addResult).not.toHaveBeenCalled();
+            if (outcome !== 'no-context' && outcome !== 'model-changed') {
+              expect(getByTestId('benchmark-run-error')).toBeTruthy();
+            }
+          }
+          expect(modelStore.isGenerationBusy).toBe(false);
+          if (
+            outcome !== 'no-context' &&
+            outcome !== 'model-changed' &&
+            outcome !== 'failed'
+          ) {
+            expect(
+              getByTestId('start-test-button').props.accessibilityState
+                .disabled,
+            ).toBe(false);
+          }
+          if (outcome !== 'ready') {
+            await act(async () => {
+              modelStore.activeModelId = model.id;
+              modelStore.context = newContext;
+              stale.mockReturnValue(false);
+            });
+            fireEvent.press(getByTestId('start-test-button'));
+            await waitFor(() =>
+              expect(newContext.bench).toHaveBeenCalledTimes(1),
+            );
+            expect(benchmarkStore.addResult).toHaveBeenCalledTimes(1);
+          }
+        } finally {
+          stale.mockRestore();
+          modelStore.activeContextSettings = settings;
+        }
+      },
+    );
+
     it('handles submission of benchmark results', async () => {
       const {getByTestId} = render(<BenchmarkScreen />);
 
@@ -149,30 +281,47 @@ describe('BenchmarkScreen', () => {
 
     it('should show benchmark loading indicator during execution', async () => {
       modelStore.activeModelId = modelStore.models[0].id;
-      modelStore.context = new LlamaContext(mockLlamaContextParams);
+      const context = new LlamaContext(mockLlamaContextParams);
+      let finish!: () => void;
+      (context.bench as jest.Mock).mockReturnValue(
+        new Promise(resolve => {
+          finish = () => resolve({speedPp: 100, speedTg: 10});
+        }),
+      );
+      modelStore.context = context;
 
-      const {getByText, getByTestId} = render(<BenchmarkScreen />);
+      const {getByText, getByTestId, queryByTestId} = render(
+        <BenchmarkScreen />,
+      );
 
       // Start benchmark
       fireEvent.press(getByTestId('start-test-button'));
 
       expect(getByTestId('loading-indicator-benchmark')).toBeDefined();
       expect(getByText('Please keep this screen open.')).toBeDefined();
+      await act(async () => finish());
+      expect(queryByTestId('loading-indicator-benchmark')).toBeNull();
     });
 
     it('should disable start button during benchmark execution', async () => {
       modelStore.activeModelId = modelStore.models[0].id;
-      modelStore.context = new LlamaContext(mockLlamaContextParams);
+      const context = new LlamaContext(mockLlamaContextParams);
+      let finish!: () => void;
+      (context.bench as jest.Mock).mockReturnValue(
+        new Promise(resolve => {
+          finish = () => resolve({speedPp: 100, speedTg: 10});
+        }),
+      );
+      modelStore.context = context;
       const {getByTestId} = render(<BenchmarkScreen />);
       const startButton = getByTestId('start-test-button');
 
       // Start benchmark
       fireEvent.press(startButton);
 
-      console.log(startButton.props.accessibilityState.disabled);
-      await waitFor(() => {
-        expect(startButton.props.accessibilityState.disabled).toBe(true);
-      });
+      expect(startButton.props.accessibilityState.disabled).toBe(true);
+      await act(async () => finish());
+      expect(startButton.props.accessibilityState.disabled).toBe(false);
     });
 
     it('records the result when bench resolves', async () => {
@@ -192,6 +341,145 @@ describe('BenchmarkScreen', () => {
           expect.objectContaining({ppAvg: 100, tgAvg: 10}),
         );
       });
+    });
+
+    it('saves the model and settings from the start of the run', async () => {
+      const model = modelStore.models[0];
+      modelStore.activeModelId = model.id;
+      const context = new LlamaContext(mockLlamaContextParams);
+      const originalSettings = modelStore.activeContextSettings;
+      const settings = {...modelStore.contextInitParams, n_ctx: 4096};
+      modelStore.activeContextSettings = settings;
+      let finish!: (value: {speedPp: number; speedTg: number}) => void;
+      (context.bench as jest.Mock).mockReturnValue(
+        new Promise(resolve => {
+          finish = resolve;
+        }),
+      );
+      modelStore.context = context;
+      const {getByTestId} = render(<BenchmarkScreen />);
+
+      try {
+        fireEvent.press(getByTestId('start-test-button'));
+        expect(modelStore.tryAcquireGeneration()).toBeNull();
+
+        await act(async () => {
+          modelStore.activeContextSettings!.n_ctx = 8192;
+          modelStore.activeModelId = undefined;
+          modelStore.context = undefined;
+          finish({speedPp: 100, speedTg: 10});
+        });
+
+        expect(benchmarkStore.addResult).toHaveBeenCalledWith(
+          expect.objectContaining({
+            modelId: model.id,
+            modelName: model.name,
+            initSettings: expect.objectContaining({n_ctx: 4096}),
+          }),
+        );
+        expect(modelStore.isGenerationBusy).toBe(false);
+      } finally {
+        modelStore.activeContextSettings = originalSettings;
+      }
+    });
+
+    it('rejects a start while chat holds the generation lease', () => {
+      modelStore.activeModelId = modelStore.models[0].id;
+      const context = new LlamaContext(mockLlamaContextParams);
+      modelStore.context = context;
+      const chat = modelStore.tryAcquireGeneration()!;
+      try {
+        const {getByTestId} = render(<BenchmarkScreen />);
+        fireEvent.press(getByTestId('start-test-button'));
+        expect(getByTestId('benchmark-run-error')).toBeTruthy();
+        expect(context.bench).not.toHaveBeenCalled();
+      } finally {
+        chat.end();
+      }
+    });
+
+    it.each([false, true])(
+      'retains the aborted lease until native bench settles (rejects=%s)',
+      async rejects => {
+        modelStore.activeModelId = modelStore.models[0].id;
+        const context = new LlamaContext(mockLlamaContextParams);
+        let settle!: () => void;
+        (context.bench as jest.Mock).mockReturnValue(
+          new Promise((resolve, reject) => {
+            settle = () => {
+              if (rejects) {
+                reject(new Error('benchmark interrupted'));
+              } else {
+                resolve({speedPp: 100, speedTg: 10});
+              }
+            };
+          }),
+        );
+        modelStore.context = context;
+        const {getByTestId, queryByTestId} = render(<BenchmarkScreen />);
+        fireEvent.press(getByTestId('start-test-button'));
+
+        modelStore.abortActiveGeneration();
+        expect(context.stopCompletion).toHaveBeenCalledTimes(1);
+        expect(modelStore.tryAcquireGeneration()).toBeNull();
+        await act(async () => settle());
+
+        expect(modelStore.isGenerationBusy).toBe(false);
+        expect(modelStore.reportExternalDecodeError).not.toHaveBeenCalled();
+        expect(benchmarkStore.addResult).not.toHaveBeenCalled();
+        expect(queryByTestId('benchmark-run-error')).toBeNull();
+      },
+    );
+
+    it('logs [PocketPalVulkan] benchmark only when context.gpu is active', async () => {
+      const infoSpy = jest.spyOn(console, 'info').mockImplementation(() => {});
+      const prevSelection = modelStore.experimentalVulkanSelection;
+      modelStore.activeModelId = modelStore.models[0].id;
+      modelStore.experimentalVulkanSelection = {
+        backend: 'vulkan',
+        layers: 'all',
+      };
+      try {
+        const cpuCtx = Object.assign(new LlamaContext(mockLlamaContextParams), {
+          gpu: false,
+        });
+        (cpuCtx.bench as jest.Mock).mockResolvedValue({
+          speedPp: 50,
+          speedTg: 8,
+        });
+        modelStore.context = cpuCtx;
+        const {getByTestId} = render(<BenchmarkScreen />);
+        fireEvent.press(getByTestId('start-test-button'));
+        await waitFor(() =>
+          expect(benchmarkStore.addResult).toHaveBeenCalledTimes(1),
+        );
+        expect(infoSpy).not.toHaveBeenCalledWith(
+          '[PocketPalVulkan] benchmark',
+          expect.any(String),
+        );
+
+        const gpuCtx = Object.assign(new LlamaContext(mockLlamaContextParams), {
+          gpu: true,
+        });
+        (gpuCtx.bench as jest.Mock).mockResolvedValue({
+          speedPp: 120,
+          speedTg: 15,
+        });
+        await act(async () => {
+          modelStore.context = gpuCtx;
+        });
+        fireEvent.press(getByTestId('start-test-button'));
+        await waitFor(() =>
+          expect(benchmarkStore.addResult).toHaveBeenCalledTimes(2),
+        );
+        expect(infoSpy).toHaveBeenCalledWith(
+          '[PocketPalVulkan] benchmark',
+          expect.any(String),
+        );
+      } finally {
+        modelStore.experimentalVulkanSelection = prevSelection;
+        infoSpy.mockRestore();
+      }
     });
 
     describe('when bench rejects', () => {
@@ -224,8 +512,33 @@ describe('BenchmarkScreen', () => {
           );
         });
         expect(startButton.props.accessibilityState.disabled).toBe(false);
+        expect(modelStore.reportExternalDecodeError).toHaveBeenCalledWith(
+          context,
+          busy,
+        );
         expect(consoleError).toHaveBeenCalledWith('Benchmark error:', busy);
         expect(benchmarkStore.addResult).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        {},
+        {speedPp: 0, speedTg: 10},
+        {speedPp: 100, speedTg: 0},
+        {speedPp: Number.NaN, speedTg: 10},
+        {speedPp: 100, speedTg: Number.POSITIVE_INFINITY},
+      ])('rejects invalid benchmark rates without saving: %p', async result => {
+        const context = new LlamaContext(mockLlamaContextParams);
+        (context.bench as jest.Mock).mockResolvedValue(result);
+        modelStore.context = context;
+        const {getByTestId} = render(<BenchmarkScreen />);
+        fireEvent.press(getByTestId('start-test-button'));
+        await waitFor(() =>
+          expect(getByTestId('benchmark-run-error')).toBeTruthy(),
+        );
+        expect(benchmarkStore.addResult).not.toHaveBeenCalled();
+        expect(
+          getByTestId('start-test-button').props.accessibilityState.disabled,
+        ).toBe(false);
       });
 
       it('clears the error when the next run succeeds', async () => {
@@ -332,6 +645,49 @@ describe('BenchmarkScreen', () => {
   });
 
   describe('Advanced Settings', () => {
+    it('allows a long prompt above ubatch when it fits the context', async () => {
+      const previous = modelStore.activeContextSettings;
+      modelStore.activeModelId = modelStore.models[0].id;
+      modelStore.context = new LlamaContext(mockLlamaContextParams);
+      modelStore.activeContextSettings = {
+        ...modelStore.contextInitParams,
+        n_ctx: 4096,
+        n_ubatch: 128,
+      };
+      try {
+        const {getByTestId, getByText} = render(<BenchmarkScreen />);
+        fireEvent.press(getByTestId('advanced-settings-button'));
+        await waitFor(() => expect(getByTestId('pp-slider')).toBeTruthy());
+        expect(getByTestId('pp-slider').props.value).toBe(3); // 512
+        fireEvent(getByTestId('pp-slider'), 'valueChange', 4); // 1024
+        expect(getByText('1024')).toBeTruthy();
+      } finally {
+        modelStore.activeContextSettings = previous;
+      }
+    });
+
+    it('clamps an oversized preset to fit a small context', async () => {
+      const previous = modelStore.activeContextSettings;
+      modelStore.activeModelId = modelStore.models[0].id;
+      modelStore.context = new LlamaContext(mockLlamaContextParams);
+      modelStore.activeContextSettings = {
+        ...modelStore.contextInitParams,
+        n_ctx: 256,
+        n_ubatch: 128,
+      };
+      try {
+        const {getByTestId, getByText} = render(<BenchmarkScreen />);
+        fireEvent.press(getByTestId('advanced-settings-button'));
+        fireEvent.press(getByText('Default'));
+        await waitFor(() =>
+          expect(getByTestId('pp-slider').props.value).toBe(1),
+        );
+        expect(getByTestId('pp-slider').props.maximumValue).toBe(1);
+      } finally {
+        modelStore.activeContextSettings = previous;
+      }
+    });
+
     it('should apply preset configurations correctly', async () => {
       modelStore.activeModelId = modelStore.models[0].id;
       modelStore.context = new LlamaContext(mockLlamaContextParams);

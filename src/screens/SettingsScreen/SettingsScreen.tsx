@@ -9,6 +9,7 @@ import {
   Alert,
   Linking,
   TouchableOpacity,
+  useWindowDimensions,
 } from 'react-native';
 
 import {debounce} from 'lodash';
@@ -87,9 +88,15 @@ import {
 import {type AvailableLanguage, languageDisplayNames, t} from '../../locales';
 import {asrTierHint, asrTierLabel} from '../../utils/asrTierLabel';
 import {checkGpuSupport} from '../../utils/deviceCapabilities';
+import type {VulkanRuntimeSupport} from '../../utils/deviceCapabilities';
+import type {
+  ExperimentalGpuLayers,
+  ExperimentalVulkanBackend,
+} from '../../utils/vulkanModelInit';
 import {exportLegacyChatSessions} from '../../utils/exportUtils';
 import {getDeviceOptions, DeviceOption} from '../../utils/deviceSelection';
 import {
+  type BackendType,
   inferBackendType,
   getAllowedCacheTypeKOptions,
   getAllowedCacheTypeVOptions,
@@ -106,6 +113,7 @@ const languageName = (code: string): string =>
 
 export const SettingsScreen: React.FC = observer(() => {
   const l10n = useContext(L10nContext);
+  const {width: windowWidth} = useWindowDimensions();
   const theme = useTheme();
   const styles = createStyles(theme);
   const isFocused = useIsFocused();
@@ -125,10 +133,13 @@ export const SettingsScreen: React.FC = observer(() => {
   const [showAuthSheet, setShowAuthSheet] = useState(false);
   const [showSearchKeySheet, setShowSearchKeySheet] = useState(false);
   const [gpuSupported, setGpuSupported] = useState(false);
+  const [vulkanRuntime, setVulkanRuntime] = useState<
+    VulkanRuntimeSupport | undefined
+  >(undefined);
   const [deviceOptions, setDeviceOptions] = useState<DeviceOption[]>([]);
-  const [currentBackend, setCurrentBackend] = useState<
-    'metal' | 'opencl' | 'hexagon' | 'cpu' | 'blas'
-  >(Platform.OS === 'ios' ? 'metal' : 'cpu');
+  const [currentBackend, setCurrentBackend] = useState<BackendType>(
+    Platform.OS === 'ios' ? 'metal' : 'cpu',
+  );
   const debouncedUpdateStore = useRef(
     debounce((value: number) => {
       modelStore.setNContext(value);
@@ -142,6 +153,7 @@ export const SettingsScreen: React.FC = observer(() => {
     const checkGpuCapabilities = async () => {
       const gpuCapabilities = await checkGpuSupport();
       setGpuSupported(gpuCapabilities.isSupported);
+      setVulkanRuntime(gpuCapabilities.vulkan);
     };
 
     checkGpuCapabilities().catch(error => {
@@ -172,9 +184,23 @@ export const SettingsScreen: React.FC = observer(() => {
 
   // Convert MobX observable to plain JS for dependency tracking
   const devicesKey = JSON.stringify(toJS(modelStore.contextInitParams.devices));
+  const experimentalSelectionKey = modelStore.experimentalVulkanSelection
+    ? `${modelStore.experimentalVulkanSelection.backend}:${modelStore.experimentalVulkanSelection.layers}`
+    : '';
 
   useEffect(() => {
     const updateBackend = async () => {
+      const selection = modelStore.experimentalVulkanSelection;
+      if (Platform.OS === 'android' && selection) {
+        if (selection.backend === 'cpu' || selection.layers === 0) {
+          setCurrentBackend('cpu');
+          return;
+        }
+        if (vulkanRuntime) {
+          setCurrentBackend(vulkanRuntime.available ? 'vulkan' : 'cpu');
+          return;
+        }
+      }
       const backend = await inferBackendType(
         modelStore.contextInitParams.devices,
       );
@@ -182,7 +208,7 @@ export const SettingsScreen: React.FC = observer(() => {
     };
 
     updateBackend();
-  }, [devicesKey]);
+  }, [devicesKey, experimentalSelectionKey, vulkanRuntime]);
 
   useEffect(() => {
     return () => {
@@ -317,6 +343,9 @@ export const SettingsScreen: React.FC = observer(() => {
     }
 
     // Android
+    if (vulkanRuntime && modelStore.experimentalVulkanSelection) {
+      return modelStore.experimentalVulkanSelection.backend;
+    }
     // No auto mode on Android - always explicit device selection
     if (!devices || devices.length === 0 || devices[0] === 'CPU') {
       return 'cpu';
@@ -331,6 +360,21 @@ export const SettingsScreen: React.FC = observer(() => {
   };
 
   const handleDeviceSelect = (option: DeviceOption) => {
+    if (
+      Platform.OS === 'android' &&
+      vulkanRuntime &&
+      (option.id === 'auto' || option.id === 'cpu' || option.id === 'vulkan')
+    ) {
+      modelStore.setExperimentalVulkanSelection({
+        backend: option.id as ExperimentalVulkanBackend,
+        layers: modelStore.experimentalVulkanSelection?.layers ?? 'all',
+      });
+      return;
+    }
+
+    if (Platform.OS === 'android' && modelStore.experimentalVulkanSelection) {
+      modelStore.setExperimentalVulkanSelection(undefined);
+    }
     modelStore.setDevices(option.devices);
 
     // Only update flash attention if current value is not valid for the selected device
@@ -343,6 +387,68 @@ export const SettingsScreen: React.FC = observer(() => {
       modelStore.setFlashAttnType(option.default_flash_attn_type);
     }
     // Otherwise, keep the user's current flash attention preference
+  };
+
+  const experimentalDeviceOptions: DeviceOption[] = vulkanRuntime
+    ? [
+        {
+          id: 'auto',
+          label: l10n.settings.vulkanAuto,
+          description: l10n.settings.vulkanExperimentalDescription,
+          n_gpu_layers: 99,
+          default_flash_attn_type: 'off',
+          valid_flash_attn_types: ['auto', 'on', 'off'],
+          platform: 'android',
+        },
+        deviceOptions.find(option => option.id === 'cpu') ?? {
+          id: 'cpu',
+          label: l10n.settings.vulkanCpu,
+          description: '',
+          devices: ['CPU'],
+          n_gpu_layers: 0,
+          default_flash_attn_type: 'off',
+          valid_flash_attn_types: ['auto', 'on', 'off'],
+          platform: 'android',
+        },
+        {
+          id: 'vulkan',
+          label: l10n.settings.vulkanBackend,
+          description: l10n.settings.vulkanExperimentalDescription,
+          n_gpu_layers: 99,
+          default_flash_attn_type: 'off',
+          valid_flash_attn_types: ['auto', 'on', 'off'],
+          platform: 'android',
+        },
+      ]
+    : [];
+  const legacyAccelerators = vulkanRuntime
+    ? deviceOptions.filter(
+        option => option.id === 'gpu' || option.id === 'hexagon',
+      )
+    : [];
+  const optionRows = vulkanRuntime
+    ? [experimentalDeviceOptions, legacyAccelerators].filter(row => row.length)
+    : [deviceOptions];
+  const visibleDeviceOptions = optionRows.flat();
+  const experimentalSelection = modelStore.experimentalVulkanSelection;
+  const showVulkanLayers =
+    !!vulkanRuntime &&
+    !!experimentalSelection &&
+    experimentalSelection.backend !== 'cpu';
+  const activeDevice = modelStore.context
+    ? modelStore.context.gpu
+      ? modelStore.context.devices?.join(', ') || 'GPU'
+      : 'CPU'
+    : l10n.settings.vulkanNoActiveModel;
+
+  const selectVulkanLayers = (value: string) => {
+    if (!experimentalSelection) return;
+    const layers: ExperimentalGpuLayers =
+      value === 'all' ? 'all' : (Number(value) as ExperimentalGpuLayers);
+    modelStore.setExperimentalVulkanSelection({
+      backend: experimentalSelection.backend,
+      layers,
+    });
   };
 
   const activeSearchProvider = searchProviderStore.providers.find(
@@ -365,7 +471,7 @@ export const SettingsScreen: React.FC = observer(() => {
 
               <View style={styles.settingItemContainer}>
                 {/* Show full UI when multiple device options available */}
-                {deviceOptions.length > 1 ? (
+                {visibleDeviceOptions.length > 1 ? (
                   <>
                     <Text variant="titleMedium" style={styles.textLabel}>
                       {Platform.OS === 'ios'
@@ -373,49 +479,86 @@ export const SettingsScreen: React.FC = observer(() => {
                         : l10n.settings.deviceSelection}
                     </Text>
                     <Text variant="labelSmall" style={styles.textDescription}>
-                      {Platform.OS === 'ios'
-                        ? l10n.settings.deviceSelectionIOSDescription
-                        : l10n.settings.deviceSelectionAndroidDescription}
+                      {vulkanRuntime
+                        ? l10n.settings.vulkanExperimentalDescription
+                        : Platform.OS === 'ios'
+                          ? l10n.settings.deviceSelectionIOSDescription
+                          : l10n.settings.deviceSelectionAndroidDescription}
                     </Text>
-                    <SegmentedButtons
-                      value={getCurrentDeviceId()}
-                      onValueChange={deviceId => {
-                        const option = deviceOptions.find(
-                          opt => opt.id === deviceId,
-                        );
-                        if (option) {
-                          handleDeviceSelect(option);
-                        }
-                      }}
-                      density="medium"
-                      buttons={deviceOptions.map(option => ({
-                        value: option.id,
-                        label: option.label,
-                        labelStyle: {
-                          fontSize: 10,
-                        },
-                        testID: `device-option-${option.id}`,
-                      }))}
-                      style={styles.segmentedButtons}
-                    />
+                    {optionRows.map((row, index) => (
+                      <SegmentedButtons
+                        key={`device-row-${index}`}
+                        value={getCurrentDeviceId()}
+                        onValueChange={deviceId => {
+                          const option = visibleDeviceOptions.find(
+                            opt => opt.id === deviceId,
+                          );
+                          if (option) handleDeviceSelect(option);
+                        }}
+                        density="medium"
+                        buttons={row.map(option => ({
+                          value: option.id,
+                          label: option.label,
+                          disabled:
+                            option.id === 'vulkan' && !vulkanRuntime?.available,
+                          labelStyle: {fontSize: 10},
+                          testID: `device-option-${option.id}`,
+                        }))}
+                        style={styles.segmentedButtons}
+                      />
+                    ))}
 
-                    {/* GPU Layers Slider */}
-                    <InputSlider
-                      testID="gpu-layers-slider"
-                      value={modelStore.contextInitParams.n_gpu_layers}
-                      onValueChange={value =>
-                        modelStore.setNGPULayers(Math.round(value))
-                      }
-                      min={0}
-                      max={99}
-                      step={1}
-                    />
-                    <Text variant="labelSmall" style={styles.textDescription}>
-                      {t(l10n.settings.layersOnGPU, {
-                        gpuLayers:
-                          modelStore.contextInitParams.n_gpu_layers.toString(),
-                      })}
-                    </Text>
+                    {showVulkanLayers ? (
+                      <>
+                        <Text
+                          variant="labelSmall"
+                          style={styles.textDescription}>
+                          {l10n.settings.vulkanRequestedLayers}
+                        </Text>
+                        {[
+                          ['0', '8', '16'],
+                          ['24', '32', 'all'],
+                        ].map((row, index) => (
+                          <SegmentedButtons
+                            key={`vulkan-layers-row-${index}`}
+                            value={String(experimentalSelection?.layers)}
+                            onValueChange={selectVulkanLayers}
+                            density="high"
+                            buttons={row.map(value => ({
+                              value,
+                              label:
+                                value === 'all'
+                                  ? l10n.settings.vulkanAllLayers
+                                  : value,
+                              testID: `vulkan-layers-${value}`,
+                            }))}
+                            style={styles.segmentedButtons}
+                          />
+                        ))}
+                      </>
+                    ) : !vulkanRuntime ||
+                      ['gpu', 'hexagon'].includes(getCurrentDeviceId()) ? (
+                      <>
+                        <InputSlider
+                          testID="gpu-layers-slider"
+                          value={modelStore.contextInitParams.n_gpu_layers}
+                          onValueChange={value =>
+                            modelStore.setNGPULayers(Math.round(value))
+                          }
+                          min={0}
+                          max={99}
+                          step={1}
+                        />
+                        <Text
+                          variant="labelSmall"
+                          style={styles.textDescription}>
+                          {t(l10n.settings.layersOnGPU, {
+                            gpuLayers:
+                              modelStore.contextInitParams.n_gpu_layers.toString(),
+                          })}
+                        </Text>
+                      </>
+                    ) : null}
                   </>
                 ) : (
                   /* Simplified UI when only CPU available */
@@ -429,9 +572,50 @@ export const SettingsScreen: React.FC = observer(() => {
                   </>
                 )}
 
+                {vulkanRuntime && (
+                  <>
+                    {vulkanRuntime.capabilities?.devices.map(
+                      (device, index) => (
+                        <Text
+                          key={`${device.vendorId}-${device.deviceId}-${index}`}
+                          variant="labelSmall"
+                          style={styles.textDescription}
+                          testID={`vulkan-device-details-${index}`}>
+                          {t(l10n.settings.vulkanDeviceDetails, {
+                            gpu: device.name,
+                            api: device.apiVersion,
+                            driver:
+                              device.driverInfo || String(device.driverVersion),
+                          })}
+                        </Text>
+                      ),
+                    )}
+                    {!vulkanRuntime.available && (
+                      <Text variant="labelSmall" style={styles.textDescription}>
+                        {t(l10n.settings.vulkanUnavailable, {
+                          reason: vulkanRuntime.reason || 'unknown',
+                        })}
+                      </Text>
+                    )}
+                    <Text variant="labelSmall" style={styles.textDescription}>
+                      {t(l10n.settings.vulkanActiveDevice, {
+                        device: activeDevice,
+                      })}
+                    </Text>
+                    {modelStore.lastVulkanFallbackReason && (
+                      <Text variant="labelSmall" style={styles.textDescription}>
+                        {t(l10n.settings.vulkanFallbackReason, {
+                          reason: modelStore.lastVulkanFallbackReason,
+                        })}
+                      </Text>
+                    )}
+                  </>
+                )}
+
                 {/* OpenCL quantization note for Android */}
                 {Platform.OS === 'android' &&
                   gpuSupported &&
+                  (!vulkanRuntime || getCurrentDeviceId() === 'gpu') &&
                   (modelStore.contextInitParams.n_gpu_layers ?? 0) > 0 && (
                     <View>
                       <Text variant="labelSmall" style={styles.textDescription}>
@@ -619,9 +803,11 @@ export const SettingsScreen: React.FC = observer(() => {
                       {l10n.settings.flashAttention}
                     </Text>
                     <Text variant="labelSmall" style={styles.textDescription}>
-                      {Platform.OS === 'ios'
-                        ? l10n.settings.flashAttentionIOSDescription
-                        : l10n.settings.flashAttentionAndroidDescription}
+                      {vulkanRuntime && experimentalSelection
+                        ? l10n.settings.flashAttentionDescription
+                        : Platform.OS === 'ios'
+                          ? l10n.settings.flashAttentionIOSDescription
+                          : l10n.settings.flashAttentionAndroidDescription}
                     </Text>
                     <SegmentedButtons
                       value={
@@ -636,7 +822,7 @@ export const SettingsScreen: React.FC = observer(() => {
                       density="high"
                       buttons={(() => {
                         const currentDeviceId = getCurrentDeviceId();
-                        const currentDevice = deviceOptions.find(
+                        const currentDevice = visibleDeviceOptions.find(
                           opt => opt.id === currentDeviceId,
                         );
                         const validTypes =
@@ -649,16 +835,19 @@ export const SettingsScreen: React.FC = observer(() => {
                         return [
                           {
                             value: 'auto',
+                            testID: 'flash-attention-auto',
                             label: l10n.settings.flashAttentionAuto,
                             disabled: !validTypes.includes('auto'),
                           },
                           {
                             value: 'on',
+                            testID: 'flash-attention-on',
                             label: l10n.settings.flashAttentionOn,
                             disabled: !validTypes.includes('on'),
                           },
                           {
                             value: 'off',
+                            testID: 'flash-attention-off',
                             label: l10n.settings.flashAttentionOff,
                             disabled: !validTypes.includes('off'),
                           },
@@ -792,7 +981,11 @@ export const SettingsScreen: React.FC = observer(() => {
                             <Menu
                               visible={draftModelMenu.visible}
                               onDismiss={draftModelMenu.close}
-                              anchor={draftModelMenu.anchor}
+                              anchor={{
+                                x: Math.max(16, windowWidth - 16),
+                                y: draftModelMenu.anchor.y,
+                              }}
+                              style={{width: Math.max(0, windowWidth - 32)}}
                               selectable>
                               <Menu.Item
                                 style={styles.menu}

@@ -6,6 +6,12 @@ import {LlamaContext} from 'llama.rn';
 import {modelStore} from '..';
 import {chatSessionRepository} from '../../repositories/ChatSessionRepository';
 import {basicModel} from '../../../jest/fixtures/models';
+import {initExperimentalVulkanModel} from '../../utils/vulkanModelInit';
+
+jest.mock('../../utils/vulkanModelInit', () => ({
+  ...jest.requireActual('../../utils/vulkanModelInit'),
+  initExperimentalVulkanModel: jest.fn(),
+}));
 
 jest.mock('../../utils/deviceCapabilities', () => ({
   ...jest.requireActual('../../utils/deviceCapabilities'),
@@ -59,7 +65,7 @@ function loadFakeModel({multimodal = false} = {}) {
     isMultimodalEnabled: jest.fn().mockResolvedValue(multimodal),
   };
   const engine = {
-    completion: jest.fn(),
+    completion: jest.fn((...args: unknown[]) => context.completion(...args)),
     stopCompletion: jest.fn().mockResolvedValue(undefined),
   };
   runInAction(() => {
@@ -92,6 +98,197 @@ describe('ModelStore generation lease', () => {
   it('grants nothing without a loaded model', async () => {
     expect(await modelStore.acquireGeneration()).toBeNull();
     expect(modelStore.tryAcquireGeneration()).toBeNull();
+  });
+
+  describe('Vulkan runtime recovery', () => {
+    const fatal = () => new Error('RNLLAMA_FATAL_DECODE status=-3');
+    const prepare = async () => {
+      const {context} = loadFakeModel();
+      const model = {...basicModel, id: 'vulkan-recovery-model'};
+      runInAction(() => {
+        modelStore.models = [model];
+        modelStore.activeModelId = model.id;
+      });
+      runInAction(() => {
+        modelStore.experimentalVulkanSelection = {
+          backend: 'vulkan',
+          layers: 'all',
+        };
+        modelStore.lastVulkanFallbackReason = null;
+        modelStore.contextInitParams.speculativeEnabled = false;
+      });
+      const initialize = initExperimentalVulkanModel as jest.Mock;
+      initialize.mockImplementation(async (_selection, params) => ({
+        context: {
+          gpu: false,
+          devices: [],
+          release: jest.fn().mockResolvedValue(undefined),
+        },
+        params: {
+          ...params,
+          devices: ['CPU'],
+          no_gpu_devices: true,
+          n_gpu_layers: 0,
+        },
+        backend: 'cpu',
+        loadTimeMs: 1,
+      }));
+      const lease = (await modelStore.acquireGeneration())!;
+      return {
+        context,
+        activeContext: modelStore.context!,
+        model,
+        lease,
+        initialize,
+        restore: () => {
+          modelStore.experimentalVulkanSelection = undefined;
+        },
+      };
+    };
+
+    it('waits for the failed lease, prevents new grants, then recovers once', async () => {
+      const p = await prepare();
+      try {
+        (modelStore as any).scheduleVulkanRecovery(
+          p.activeContext,
+          p.model,
+          fatal(),
+          {isMultimodalInit: false},
+        );
+        (modelStore as any).scheduleVulkanRecovery(
+          p.activeContext,
+          p.model,
+          fatal(),
+          {isMultimodalInit: false},
+        );
+        await flush();
+        expect(p.context.release).not.toHaveBeenCalled();
+        expect(p.lease.signal.aborted).toBe(false);
+        expect(modelStore.tryAcquireGeneration()).toBeNull();
+        const nextGeneration = modelStore.acquireGeneration();
+        p.lease.end();
+        await (modelStore as any).contextOperationMutex;
+        expect(p.context.release).toHaveBeenCalledTimes(1);
+        expect(p.initialize).toHaveBeenCalledTimes(1);
+        expect(p.initialize.mock.calls[0][0]).toEqual({
+          backend: 'cpu',
+          layers: 'all',
+        });
+        expect(modelStore.activeContextSettings?.n_gpu_layers).toBe(0);
+        expect(modelStore.lastVulkanFallbackReason).toContain('status=-3');
+        const nextLease = await nextGeneration;
+        expect(nextLease).not.toBeNull();
+        nextLease?.end();
+      } finally {
+        p.lease.end();
+        p.restore();
+      }
+    });
+
+    it('does not recover after cancellation or unrelated errors', async () => {
+      const p = await prepare();
+      try {
+        (modelStore as any).scheduleVulkanRecovery(
+          p.activeContext,
+          p.model,
+          new Error('Context is full'),
+          {isMultimodalInit: false},
+        );
+        p.lease.abort();
+        (modelStore as any).scheduleVulkanRecovery(
+          p.activeContext,
+          p.model,
+          fatal(),
+          {isMultimodalInit: false},
+        );
+        p.lease.end();
+        await flush();
+        expect(p.context.release).not.toHaveBeenCalled();
+        expect(p.initialize).not.toHaveBeenCalled();
+      } finally {
+        p.lease.end();
+        p.restore();
+      }
+    });
+
+    it('honours an unload requested while the failing lease is active', async () => {
+      const p = await prepare();
+      try {
+        (modelStore as any).scheduleVulkanRecovery(
+          p.activeContext,
+          p.model,
+          fatal(),
+          {isMultimodalInit: false},
+        );
+        const unload = modelStore.manualReleaseContext();
+        p.lease.end();
+        await unload;
+        expect(p.context.release).toHaveBeenCalledTimes(1);
+        expect(p.initialize).not.toHaveBeenCalled();
+      } finally {
+        p.lease.end();
+        p.restore();
+      }
+    });
+
+    it('does not initialize CPU if native release fails', async () => {
+      const p = await prepare();
+      const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        p.context.release.mockRejectedValueOnce(new Error('release failed'));
+        (modelStore as any).scheduleVulkanRecovery(
+          p.activeContext,
+          p.model,
+          fatal(),
+          {isMultimodalInit: false},
+        );
+        p.lease.end();
+        await (modelStore as any).contextOperationMutex;
+        expect(p.initialize).not.toHaveBeenCalled();
+        expect(modelStore.context).toBe(p.activeContext);
+        expect(modelStore.engine).toBeUndefined();
+        expect(modelStore.lastVulkanFallbackReason).toContain('status=-3');
+      } finally {
+        error.mockRestore();
+        p.lease.end();
+        p.restore();
+      }
+    });
+
+    it('discards a CPU context if the backend choice changes during reload', async () => {
+      const p = await prepare();
+      const init = deferred<any>();
+      const cpuContext = {
+        gpu: false,
+        devices: [],
+        release: jest.fn().mockResolvedValue(undefined),
+      };
+      p.initialize.mockReturnValueOnce(init.promise);
+      try {
+        (modelStore as any).scheduleVulkanRecovery(
+          p.activeContext,
+          p.model,
+          fatal(),
+          {isMultimodalInit: false},
+        );
+        p.lease.end();
+        await waitUntil(() => p.initialize.mock.calls.length === 1);
+        modelStore.setExperimentalVulkanSelection(undefined);
+        init.resolve({
+          context: cpuContext,
+          params: {n_gpu_layers: 0},
+          backend: 'cpu',
+          loadTimeMs: 1,
+        });
+        await (modelStore as any).contextOperationMutex;
+        expect(cpuContext.release).toHaveBeenCalledTimes(1);
+        expect(modelStore.context).toBeUndefined();
+        expect(modelStore.lastVulkanFallbackReason).toBeNull();
+      } finally {
+        p.lease.end();
+        p.restore();
+      }
+    });
   });
 
   it('release aborts the held lease and frees the context only after it ends', async () => {
@@ -185,7 +382,7 @@ describe('ModelStore generation lease', () => {
 
   describe('VideoPal image completion', () => {
     it('skips frames while a completion holds the lease, stops it on abort, and release waits only for it', async () => {
-      const {context} = loadFakeModel({multimodal: true});
+      const {context, engine} = loadFakeModel({multimodal: true});
       const firstFrame = deferred<{text: string}>();
       context.completion.mockReturnValueOnce(firstFrame.promise);
       const onComplete = jest.fn();
@@ -196,6 +393,7 @@ describe('ModelStore generation lease', () => {
         onComplete,
       });
       await waitUntil(() => context.completion.mock.calls.length === 1);
+      expect(engine.completion).toHaveBeenCalledTimes(1);
       expect(modelStore.inferencing).toBe(true);
 
       await modelStore.startImageCompletion({
@@ -203,6 +401,7 @@ describe('ModelStore generation lease', () => {
         image_path: '/frame2.jpg',
       });
       expect(context.completion).toHaveBeenCalledTimes(1);
+      expect(engine.completion).toHaveBeenCalledTimes(1);
 
       modelStore.abortActiveGeneration();
       await new Promise(resolve => setTimeout(resolve, 1000));

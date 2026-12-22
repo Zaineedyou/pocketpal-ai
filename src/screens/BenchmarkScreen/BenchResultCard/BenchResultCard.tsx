@@ -184,9 +184,10 @@ export const BenchResultCard = ({result, onDelete, onShare}: Props) => {
                   {t(
                     l10n.benchmark.benchmarkResultCard.modelSettings.gpuLayers,
                     {
-                      layers: (
-                        result.initSettings.n_gpu_layers || 0
-                      ).toString(),
+                      layers:
+                        result.initSettings.n_gpu_layers === -2
+                          ? l10n.settings.vulkanAllLayers
+                          : (result.initSettings.n_gpu_layers || 0).toString(),
                     },
                   )}
                   {(result.initSettings as any).devices &&

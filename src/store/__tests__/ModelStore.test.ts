@@ -56,6 +56,8 @@ import {processHFSearchResults} from '../../utils/hf';
 import type {HuggingFaceModel, ModelFile} from '../../utils/types';
 import {l10n, t} from '../../locales';
 import {NetworkError} from '../../utils/errors';
+import {LocalCompletionEngine} from '../../api/completionEngines';
+import {isHighEndDevice} from '../../utils/deviceCapabilities';
 // Mock deviceCapabilities
 jest.mock('../../utils/deviceCapabilities', () => ({
   ...jest.requireActual('../../utils/deviceCapabilities'),
@@ -149,6 +151,358 @@ describe('ModelStore', () => {
 
   afterEach(() => {
     showErrorSpy.mockRestore();
+  });
+
+  describe('Experimental Vulkan model init', () => {
+    const originalInitContext = modelStore.initContext;
+    const nativeInit = initializeLlama as jest.Mock;
+    let originalOS: typeof Platform.OS;
+    let originalSettings: typeof modelStore.contextInitParams;
+    let previousGpuInfo: ReturnType<jest.Mock['getMockImplementation']>;
+    let previousDevices: ReturnType<jest.Mock['getMockImplementation']>;
+
+    const context = (gpu: boolean) => ({
+      gpu,
+      devices: gpu ? ['Vulkan0'] : [],
+      reasonNoGPU: '',
+      release: jest.fn().mockResolvedValue(undefined),
+      isMultimodalEnabled: jest.fn().mockResolvedValue(false),
+    });
+
+    beforeEach(() => {
+      originalOS = Platform.OS;
+      originalSettings = {...modelStore.contextInitParams};
+      Platform.OS = 'android';
+      modelStore.initContext = originalInitContext;
+      runInAction(() => {
+        modelStore.isContextLoading = false;
+        modelStore.benchmarkActive = false;
+        modelStore.modelLoadError = null;
+        modelStore.contextInitParams = {
+          ...originalSettings,
+          devices: ['CPU'],
+          n_gpu_layers: 0,
+          use_mmap: 'false',
+          speculativeEnabled: false,
+        };
+      });
+      const gpuInfo = NativeHardwareInfo.getGPUInfo as jest.Mock;
+      const discover = getBackendDevicesInfo as jest.Mock;
+      previousGpuInfo = gpuInfo.getMockImplementation();
+      previousDevices = discover.getMockImplementation();
+      gpuInfo.mockResolvedValue({
+        vulkan: {
+          loaderAvailable: true,
+          available: true,
+          devices: [{computeQueue: true, storageBuffer16BitAccess: true}],
+        },
+      });
+      discover.mockResolvedValue([
+        {
+          backend: 'Vulkan',
+          deviceName: 'Vulkan0',
+          type: 'igpu',
+          maxMemorySize: 0,
+        },
+      ]);
+      nativeInit.mockReset().mockResolvedValue(context(true));
+    });
+
+    afterEach(() => {
+      const gpuInfo = NativeHardwareInfo.getGPUInfo as jest.Mock;
+      const discover = getBackendDevicesInfo as jest.Mock;
+      gpuInfo.mockReset();
+      discover.mockReset();
+      if (previousGpuInfo) gpuInfo.mockImplementation(previousGpuInfo);
+      if (previousDevices) discover.mockImplementation(previousDevices);
+      modelStore.setExperimentalVulkanSelection(undefined);
+      Platform.OS = originalOS;
+      runInAction(() => {
+        modelStore.contextInitParams = originalSettings;
+        modelStore.context = undefined;
+        modelStore.engine = undefined;
+        modelStore.activeModelId = undefined;
+      });
+    });
+
+    it('passes an explicit Vulkan selection through the real model load path', async () => {
+      modelStore.setExperimentalVulkanSelection({
+        backend: 'vulkan',
+        layers: 16,
+      });
+      expect(modelStore.isExperimentalVulkanContextStale).toBe(true);
+      await modelStore.initContext(basicModel);
+      expect(modelStore.isExperimentalVulkanContextStale).toBe(false);
+      expect(nativeInit).toHaveBeenCalledTimes(1);
+      expect(nativeInit.mock.calls[0][0]).toMatchObject({
+        devices: ['Vulkan0'],
+        no_gpu_devices: false,
+        n_gpu_layers: 16,
+      });
+      expect(modelStore.activeContextSettings?.n_gpu_layers).toBe(16);
+      expect(modelStore.lastVulkanFallbackReason).toBeNull();
+      modelStore.setExperimentalVulkanSelection({backend: 'cpu', layers: 16});
+      expect(modelStore.isExperimentalVulkanContextStale).toBe(true);
+    });
+
+    it('records the first failure and the actual CPU parameters after retry', async () => {
+      nativeInit
+        .mockRejectedValueOnce(new Error('Vulkan allocation failed'))
+        .mockResolvedValueOnce(context(false));
+      modelStore.setExperimentalVulkanSelection({
+        backend: 'auto',
+        layers: 'all',
+      });
+      await modelStore.initContext(basicModel);
+      expect(nativeInit).toHaveBeenCalledTimes(2);
+      expect(nativeInit.mock.calls[1][0]).toMatchObject({
+        devices: ['CPU'],
+        no_gpu_devices: true,
+        n_gpu_layers: 0,
+      });
+      expect(modelStore.activeContextSettings?.n_gpu_layers).toBe(0);
+      expect(modelStore.lastVulkanFallbackReason).toContain(
+        'Vulkan allocation failed',
+      );
+      expect(modelStore.isExperimentalVulkanContextStale).toBe(false);
+
+      // Passive initContext keeps the working CPU fallback without looping.
+      await modelStore.initContext(basicModel);
+      expect(nativeInit).toHaveBeenCalledTimes(2);
+
+      // Explicit reinitializeContext retries Vulkan and clears fallback reason.
+      nativeInit.mockResolvedValueOnce(context(true));
+      modelStore.models = [basicModel];
+      await modelStore.reinitializeContext();
+      expect(nativeInit).toHaveBeenCalledTimes(3);
+      expect(nativeInit.mock.calls[2][0]).toMatchObject({
+        devices: ['Vulkan0'],
+        no_gpu_devices: false,
+        n_gpu_layers: -2,
+      });
+      expect(modelStore.lastVulkanFallbackReason).toBeNull();
+    });
+
+    it('recovers external benchmark decode errors and direct vk:: exceptions on CPU', async () => {
+      const gpu = Object.assign(
+        new LlamaContext(mockLlamaContextParams),
+        context(true),
+      );
+      nativeInit
+        .mockResolvedValueOnce(gpu)
+        .mockResolvedValueOnce(context(false));
+      modelStore.models = [basicModel];
+      modelStore.setExperimentalVulkanSelection({
+        backend: 'vulkan',
+        layers: 'all',
+      });
+      await modelStore.initContext(basicModel);
+      const lease = modelStore.tryAcquireGeneration()!;
+      try {
+        modelStore.reportExternalDecodeError(
+          gpu,
+          new Error(
+            'RNLLAMA_FATAL_DECODE status=-2: vk::DeviceLostError: Queue::submit',
+          ),
+        );
+        expect(gpu.release).not.toHaveBeenCalled();
+      } finally {
+        lease.end();
+      }
+      await (modelStore as any).contextOperationMutex;
+      expect(gpu.release).toHaveBeenCalledTimes(1);
+      expect(nativeInit).toHaveBeenCalledTimes(2);
+      expect(modelStore.lastVulkanFallbackReason).toContain(
+        'vk::DeviceLostError',
+      );
+    });
+
+    it('recovers a fatal generation error on CPU after the generation lease ends', async () => {
+      const gpu = Object.assign(
+        new LlamaContext(mockLlamaContextParams),
+        context(true),
+      );
+      const failure = new Error('RNLLAMA_FATAL_DECODE status=-3');
+      (gpu.completion as jest.Mock).mockRejectedValueOnce(failure);
+      nativeInit
+        .mockResolvedValueOnce(gpu)
+        .mockResolvedValueOnce(context(false));
+      modelStore.models = [basicModel];
+      modelStore.setExperimentalVulkanSelection({
+        backend: 'vulkan',
+        layers: 'all',
+      });
+      await modelStore.initContext(basicModel);
+      const lease = (await modelStore.acquireGeneration())!;
+      try {
+        await expect(
+          lease.engine.completion({messages: []} as any),
+        ).rejects.toBe(failure);
+        expect(gpu.release).not.toHaveBeenCalled();
+        lease.end();
+        await (modelStore as any).contextOperationMutex;
+        expect(gpu.release).toHaveBeenCalledTimes(1);
+        expect(nativeInit).toHaveBeenCalledTimes(2);
+        expect(nativeInit.mock.calls[1][0]).toMatchObject({
+          devices: ['CPU'],
+          no_gpu_devices: true,
+          n_gpu_layers: 0,
+        });
+        expect(modelStore.lastVulkanFallbackReason).toContain('status=-3');
+      } finally {
+        lease.end();
+      }
+    });
+
+    it('recovers an image completion through the same engine error path as chat', async () => {
+      const gpu = Object.assign(
+        new LlamaContext(mockLlamaContextParams),
+        context(true),
+        {releaseMultimodal: jest.fn().mockResolvedValue(undefined)},
+      );
+      const failure = new Error('RNLLAMA_FATAL_DECODE status=-3');
+      (gpu.completion as jest.Mock).mockRejectedValueOnce(failure);
+      nativeInit
+        .mockResolvedValueOnce(gpu)
+        .mockResolvedValueOnce(context(false));
+      modelStore.models = [basicModel];
+      modelStore.setExperimentalVulkanSelection({
+        backend: 'vulkan',
+        layers: 'all',
+      });
+      await modelStore.initContext(basicModel);
+      runInAction(() => {
+        modelStore.isMultimodalActive = true;
+      });
+      const onError = jest.fn();
+      const onComplete = jest.fn();
+      await modelStore.startImageCompletion({
+        prompt: 'Describe the synthetic frame',
+        image_path: '/synthetic-frame.jpg',
+        onError,
+        onComplete,
+      });
+      await (modelStore as any).contextOperationMutex;
+      expect(onError).toHaveBeenCalledWith(failure);
+      expect(onComplete).not.toHaveBeenCalled();
+      expect(gpu.release).toHaveBeenCalledTimes(1);
+      expect(nativeInit).toHaveBeenCalledTimes(2);
+      expect(nativeInit.mock.calls[1][0]).toMatchObject({
+        devices: ['CPU'],
+        no_gpu_devices: true,
+        n_gpu_layers: 0,
+      });
+      expect(modelStore.lastVulkanFallbackReason).toContain('status=-3');
+      expect(modelStore.inferencing).toBe(false);
+    });
+
+    it('can reload the same model after recovery fails to release its context', async () => {
+      const gpu = Object.assign(
+        new LlamaContext(mockLlamaContextParams),
+        context(true),
+      );
+      (gpu.completion as jest.Mock).mockRejectedValueOnce(
+        new Error('RNLLAMA_FATAL_DECODE status=-3'),
+      );
+      gpu.release.mockRejectedValueOnce(new Error('release failed'));
+      nativeInit
+        .mockResolvedValueOnce(gpu)
+        .mockResolvedValueOnce(context(true));
+      modelStore.models = [basicModel];
+      modelStore.setExperimentalVulkanSelection({backend: 'vulkan', layers: 8});
+      await modelStore.initContext(basicModel);
+      const lease = (await modelStore.acquireGeneration())!;
+      await expect(
+        lease.engine.completion({messages: []} as any),
+      ).rejects.toThrow('status=-3');
+      lease.end();
+      await (modelStore as any).contextOperationMutex;
+      expect(modelStore.engine).toBeUndefined();
+      await modelStore.initContext(basicModel);
+      expect(gpu.release).toHaveBeenCalledTimes(2);
+      expect(nativeInit).toHaveBeenCalledTimes(2);
+      expect(modelStore.engine).toBeDefined();
+    });
+
+    it('preserves an explicit multimodal projector during CPU recovery', async () => {
+      (isHighEndDevice as jest.Mock).mockResolvedValueOnce(true);
+      const gpu = Object.assign(
+        new LlamaContext(mockLlamaContextParams),
+        context(true),
+        {
+          initMultimodal: jest.fn().mockResolvedValue(true),
+          isMultimodalEnabled: jest.fn().mockResolvedValue(true),
+          releaseMultimodal: jest.fn().mockResolvedValue(undefined),
+        },
+      );
+      const cpu = Object.assign(
+        new LlamaContext(mockLlamaContextParams),
+        context(false),
+        {
+          initMultimodal: jest.fn().mockResolvedValue(true),
+          isMultimodalEnabled: jest.fn().mockResolvedValue(true),
+          releaseMultimodal: jest.fn().mockResolvedValue(undefined),
+        },
+      );
+      (gpu.completion as jest.Mock).mockRejectedValueOnce(
+        new Error('RNLLAMA_FATAL_DECODE status=-3'),
+      );
+      nativeInit.mockResolvedValueOnce(gpu).mockResolvedValueOnce(cpu);
+      const visionModel = {...basicModel, supportsMultimodal: true};
+      modelStore.models = [visionModel];
+      modelStore.setExperimentalVulkanSelection({
+        backend: 'vulkan',
+        layers: 'all',
+      });
+      await modelStore.initContext(visionModel, '/custom/projector.gguf');
+      const lease = (await modelStore.acquireGeneration())!;
+      await expect(
+        lease.engine.completion({messages: []} as any),
+      ).rejects.toThrow('status=-3');
+      lease.end();
+      await (modelStore as any).contextOperationMutex;
+      expect(cpu.initMultimodal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          path: '/custom/projector.gguf',
+          use_gpu: false,
+        }),
+      );
+      expect(modelStore.context).toBe(cpu);
+    });
+
+    it('reloads an already active model when the experimental selection changes', async () => {
+      const first = context(true);
+      nativeInit
+        .mockResolvedValueOnce(first)
+        .mockResolvedValueOnce(context(false));
+      modelStore.setExperimentalVulkanSelection({backend: 'vulkan', layers: 8});
+      await modelStore.initContext(basicModel);
+      modelStore.setExperimentalVulkanSelection({backend: 'cpu', layers: 8});
+      await modelStore.initContext(basicModel);
+      expect(first.release).toHaveBeenCalledTimes(1);
+      expect(nativeInit).toHaveBeenCalledTimes(2);
+      expect(nativeInit.mock.calls[1][0]).toMatchObject({
+        devices: ['CPU'],
+        n_gpu_layers: 0,
+      });
+    });
+
+    it('does not load a replacement if the active context fails to release', async () => {
+      const first = context(true);
+      first.release.mockRejectedValue(new Error('release failed'));
+      nativeInit.mockResolvedValueOnce(first);
+      modelStore.setExperimentalVulkanSelection({backend: 'vulkan', layers: 8});
+      await modelStore.initContext(basicModel);
+      modelStore.setExperimentalVulkanSelection({backend: 'cpu', layers: 8});
+      await expect(modelStore.initContext(basicModel)).rejects.toThrow(
+        'release failed',
+      );
+      expect(nativeInit).toHaveBeenCalledTimes(1);
+      expect(modelStore.context).toMatchObject({
+        gpu: true,
+        devices: ['Vulkan0'],
+      });
+    });
   });
 
   describe('Hexagon load device resolution', () => {
@@ -5355,7 +5709,12 @@ describe('ModelStore', () => {
       runInAction(() => {
         modelStore.isMultimodalActive = true;
         modelStore.engine = {
-          completion: jest.fn(),
+          completion: jest.fn(
+            (...args: Parameters<LocalCompletionEngine['completion']>) =>
+              new LocalCompletionEngine(modelStore.context!).completion(
+                ...args,
+              ),
+          ),
           stopCompletion: jest.fn(),
         } as any;
       });
@@ -6035,19 +6394,22 @@ describe('ModelStore', () => {
         isMultimodalEnabled: jest.fn().mockResolvedValue(false),
       } as unknown as LlamaContext;
 
-      // Set up as if model is already loaded
-      runInAction(() => {
-        modelStore.context = mockContext;
-        modelStore.activeModelId = model.id;
-      });
-
       initLlamaMock.mockReset();
+      initLlamaMock.mockResolvedValue(mockContext);
+      // A reusable context has a live engine and the current selection revision.
+      // Loading through the store establishes both; a retained failed context
+      // without an engine must instead retry release and initialization.
+      await modelStore.initContext(model);
+      expect(modelStore.engine).toBeDefined();
+      const retainedContext = modelStore.context;
+      initLlamaMock.mockClear();
 
       const result = await modelStore.initContext(model);
 
       // Should return existing context without calling initLlama
-      expect(result).toBeTruthy();
+      expect(result).toBe(retainedContext);
       expect(initLlamaMock).not.toHaveBeenCalled();
+      expect(mockContext.release).not.toHaveBeenCalled();
     });
 
     it('should skip outdated load requests during rapid switching', async () => {

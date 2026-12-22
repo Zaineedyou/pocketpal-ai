@@ -14,32 +14,59 @@ import {RemoteModelRequestWithdrawnError} from '../utils/errors';
 import {isModelNotLoaded} from './llamaServer/routerWire';
 
 export class LocalCompletionEngine implements CompletionEngine {
-  constructor(private context: LlamaContext) {}
+  constructor(
+    private context: LlamaContext,
+    private logVulkanTimings = false,
+    private onCompletionError?: (error: unknown) => void,
+  ) {}
 
   async completion(
     params: ApiCompletionParams,
     callback?: (data: CompletionStreamData) => void,
   ): Promise<CompletionResult> {
-    const result = await this.context.completion(
-      params,
-      callback
-        ? data => {
-            callback({
-              token: data.token,
-              content: data.content,
-              reasoning_content: data.reasoning_content,
-              tool_calls: data.tool_calls,
-              accumulated_text: data.accumulated_text,
-            });
-          }
-        : undefined,
-    );
+    let result;
+    try {
+      result = await this.context.completion(
+        params,
+        callback
+          ? data => {
+              callback({
+                token: data.token,
+                content: data.content,
+                reasoning_content: data.reasoning_content,
+                tool_calls: data.tool_calls,
+                accumulated_text: data.accumulated_text,
+              });
+            }
+          : undefined,
+      );
+    } catch (error) {
+      try {
+        this.onCompletionError?.(error);
+      } catch (notificationError) {
+        console.warn(
+          '[PocketPalVulkan] recovery scheduling failed',
+          notificationError,
+        );
+      }
+      throw error;
+    }
+    const timings = normaliseTimings(result.timings);
+    if (this.logVulkanTimings) {
+      console.info(
+        '[PocketPalVulkan] completion',
+        JSON.stringify({
+          promptTokensPerSecond: timings?.prompt_per_second ?? null,
+          generationTokensPerSecond: timings?.predicted_per_second ?? null,
+        }),
+      );
+    }
     return {
       text: result.text,
       content: result.content,
       reasoning_content: result.reasoning_content,
       tool_calls: result.tool_calls,
-      timings: normaliseTimings(result.timings),
+      timings,
       tokens_predicted: result.tokens_predicted,
       tokens_evaluated: result.tokens_evaluated,
       draft_tokens: result.draft_tokens,

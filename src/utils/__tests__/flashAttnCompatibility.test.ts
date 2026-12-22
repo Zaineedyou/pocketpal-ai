@@ -105,6 +105,11 @@ describe('flashAttnCompatibility', () => {
         expect(await inferBackendType(['HTP:0'])).toBe('hexagon');
         expect(await inferBackendType(['HTP:1'])).toBe('hexagon');
       });
+
+      it('should return vulkan when devices array starts with Vulkan', async () => {
+        expect(await inferBackendType(['Vulkan0'])).toBe('vulkan');
+        expect(await inferBackendType(['vulkan'])).toBe('vulkan');
+      });
     });
   });
 
@@ -170,6 +175,11 @@ describe('flashAttnCompatibility', () => {
         expect(result.safe).toBe(true);
       });
 
+      it('should be safe for Vulkan backend', () => {
+        const result = isCacheTypeVSafe(CacheType.Q8_0, 'on', 'vulkan');
+        expect(result.safe).toBe(true);
+      });
+
       it('should be unsafe for OpenCL backend', () => {
         const result = isCacheTypeVSafe(CacheType.Q8_0, 'on', 'opencl');
         expect(result.safe).toBe(false);
@@ -200,6 +210,11 @@ describe('flashAttnCompatibility', () => {
 
       it('should be safe for BLAS backend', () => {
         const result = isCacheTypeVSafe(CacheType.Q8_0, 'auto', 'blas');
+        expect(result.safe).toBe(true);
+      });
+
+      it('should be safe for Vulkan backend', () => {
+        const result = isCacheTypeVSafe(CacheType.Q8_0, 'auto', 'vulkan');
         expect(result.safe).toBe(true);
       });
 
@@ -259,6 +274,7 @@ describe('flashAttnCompatibility', () => {
       const backends: BackendType[] = [
         'metal',
         'opencl',
+        'vulkan',
         'cpu',
         'hexagon',
         'blas',
@@ -342,6 +358,7 @@ describe('flashAttnCompatibility', () => {
       const backends: BackendType[] = [
         'metal',
         'opencl',
+        'vulkan',
         'cpu',
         'hexagon',
         'blas',

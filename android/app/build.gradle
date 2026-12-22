@@ -3,6 +3,19 @@ apply plugin: "org.jetbrains.kotlin.android"
 apply plugin: "org.jetbrains.kotlin.kapt"
 apply plugin: "com.facebook.react"
 
+def vulkanExperiment = (project.findProperty('rnllamaVulkan') ?: 'false').toString() == 'true'
+if (vulkanExperiment) {
+    def requestedTasks = gradle.startParameter.taskNames
+    def recoveryProbeBuild = System.getenv('E2E_BUILD') == 'true'
+    def allowedTask = recoveryProbeBuild ? 'assembleE2eDebug' : 'assembleVulkanDebug'
+    if (!requestedTasks || requestedTasks.any { it.tokenize(':').last() != allowedTask }) {
+        throw new GradleException("rnllamaVulkan requires ${allowedTask}; E2E_BUILD=true is only allowed with the isolated E2E debug target")
+    }
+    if (project.findProperty('reactNativeArchitectures')?.toString() != 'arm64-v8a') {
+        throw new GradleException('Vulkan experiment requires -PreactNativeArchitectures=arm64-v8a')
+    }
+}
+
 // Add the Google Services plugin dependency
 // This is used exclusively for sending benchmarks (with user consent) to Hugging Face Spaces via Firebase.
 // Firebase is used for App Check functionality, allowing unauthenticated users to submit their benchmark data securely.
@@ -13,6 +26,10 @@ apply plugin: "com.google.gms.google-services"
  * By default you don't need to apply any configuration, just uncomment the lines you need.
  */
 react {
+    // The experimental APK must run without Metro, so bundle JS into it.
+    if (vulkanExperiment) {
+        debuggableVariants = []
+    }
     /* Folders */
     //   The root of your project, i.e. where "package.json" lives. Default is '../..'
     // root = file("../../")
@@ -84,14 +101,32 @@ android {
     compileSdk rootProject.ext.compileSdkVersion
 
     namespace "com.pocketpal"
+    if (vulkanExperiment) {
+        // libadrenotools needs the hook libraries and driver extracted on disk.
+        packagingOptions {
+            jniLibs {
+                useLegacyPackaging = true
+            }
+        }
+    }
     defaultConfig {
         applicationId "com.pocketpalai"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 163
         versionName "1.25.1"
+        buildConfigField "boolean", "EXPERIMENTAL_VULKAN", vulkanExperiment.toString()
+        externalNativeBuild {
+            cmake {
+                arguments "-DPOCKETPAL_VULKAN_DIAGNOSTICS=${vulkanExperiment ? 'ON' : 'OFF'}"
+            }
+        }
         ndk {
-            abiFilters "arm64-v8a", "x86_64"
+            if (vulkanExperiment) {
+                abiFilters "arm64-v8a"
+            } else {
+                abiFilters "arm64-v8a", "x86_64"
+            }
         }
     }
     externalNativeBuild {
@@ -169,6 +204,12 @@ android {
 
     flavorDimensions "distribution"
     productFlavors {
+        if (vulkanExperiment) {
+            vulkan {
+                dimension "distribution"
+                applicationIdSuffix ".vulkan"
+            }
+        }
         prod {
             dimension "distribution"
             // applicationId stays as defaultConfig: com.pocketpalai
@@ -191,6 +232,9 @@ android {
     variantFilter { variant ->
         def flavors = variant.flavors*.name
         def buildType = variant.buildType.name
+        if (flavors.contains('vulkan') && buildType != 'debug') {
+            setIgnore(true)
+        }
         if (flavors.contains('e2e') && buildType == 'release') {
             setIgnore(true)
         }
