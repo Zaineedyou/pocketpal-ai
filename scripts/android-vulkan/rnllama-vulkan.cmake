@@ -114,6 +114,7 @@ function(rnllama_add_vulkan target_name)
     target_sources(${target_name} PRIVATE
         "${vk_dir}/ggml-vulkan.cpp"
         "${vk_dir}/ggml-vulkan-buffers.cpp"
+        "${vk_dir}/ggml-vulkan-comm.cpp"
         "${vk_dir}/ggml-vulkan-debug.cpp"
         "${header}")
     file(GLOB shader_sources CONFIGURE_DEPENDS "${shader_dir}/*.comp")
