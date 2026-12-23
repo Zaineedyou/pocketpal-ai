@@ -18,8 +18,7 @@ jobs:
       - name: Turnip driver (Adreno)
         env: {GH_TOKEN: '${{ github.token }}'}
         run: |
-          curl -fsSL -o /tmp/turnip.zip https://github.com/bmdhacks/armsx2-turnip/releases/download/axfl3-011/turnip-axfl3-011-android.zip
-          unzip -o /tmp/turnip.zip -d /tmp/turnip
+          unzip -o turnip-axfl3-011-android.zip -d /tmp/turnip
           echo "7675600a43f9626d351897940c29a11843e62660c9e2372e32bb586a037f0212  /tmp/turnip/libvulkan_freedreno.so" | sha256sum -c -
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
           cp /tmp/turnip/libvulkan_freedreno.so android/app/src/main/jniLibs/arm64-v8a/
